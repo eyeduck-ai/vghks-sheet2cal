@@ -80,7 +80,7 @@ class TechnicalWriteTests(unittest.TestCase):
         self.assertEqual(book, original)
         self.assertNotIn("updateCells", {kind for request in requests for kind in request})
         updated, changed = execute(book, requests)
-        self.assertEqual(changed, 6)  # Two headers, two day IDs, two patient IDs.
+        self.assertEqual(changed, 5)  # One header, two day IDs, two patient IDs.
         self.assertFalse(scan(updated)["issues"])
         self.assertEqual({p["uid"] for p in scan(updated)["patients"]},
                          {p["uid"] for p in scan(plan["book"])["patients"]})
@@ -116,7 +116,7 @@ class TechnicalWriteTests(unittest.TestCase):
         self.assertFalse(plan["issues"])
         requests = guard_technical_writes(book, plan["requests"])
         updated, changed = execute(book, requests)
-        self.assertEqual(changed, 6)  # Two headers and one UID in each tab.
+        self.assertEqual(changed, 4)  # One header and one UID in each tab.
         self.assertFalse(scan(updated)["issues"])
         self.assertEqual(updated["sheets"][1]["rows"][:5], book["sheets"][1]["rows"][:5])
         self.assertEqual(updated["sheets"][1]["rows"][6][:3], book["sheets"][1]["rows"][6][:3])

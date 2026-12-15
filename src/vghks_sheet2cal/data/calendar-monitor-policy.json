@@ -1,6 +1,6 @@
 {
-  "policy_version": "1.4.0",
-  "schema_contract_version": "1.3.0",
+  "policy_version": "3.0.0",
+  "schema_contract_version": "2.0.0",
   "applies_to": "vghks-sheet2cal",
   "timezone": "Asia/Taipei",
   "precedence": {
@@ -10,11 +10,13 @@
     "strict_consumers": "Shared core, main clinical program and GAS writers retain fail-closed duplicate/orphan identity diagnostics. This policy changes no sheet fields, identity format, clinical MRN checks or generated core/GAS data."
   },
   "identity": {
-    "tracking": ["ScheduleSyncId", "CalendarEventId"],
-    "manual_add": "Allocate missing technical IDs automatically only when the source row is unambiguous; preserve all clinical cells and formulas.",
-    "whole_row_move": "A native whole-row move carries both IDs and updates the original Calendar event, including moves between day blocks, campuses or supported tabs with compatible headers and column layout.",
+    "tracking": ["ScheduleSyncId"],
+    "bindings": "Store Calendar event IDs locally by source and ScheduleSyncId. UID-only tabs never receive a CalendarEventId column or event writeback. Legacy tabs retain their existing bindings during migration.",
+    "copied_rows": "A repeated literal patient UID on UID-only tabs may be split only when exactly one row matches the previously confirmed sheet, effective day, day UID and full source content. Verify before and after conditional writes. No row order tiebreaker, no assigning a copy the original event. Keep unresolved groups quarantined and visible.",
+    "manual_add": "Allocate a missing schedule ID for an unambiguous patient row. A nonblank MRN and eligible date are required to create or recreate an event. An existing compatible event may be updated during a temporary MRN gap.",
+    "whole_row_move": "A native whole-row move carries the schedule UID and updates the original Calendar event, including moves between day blocks, campuses or supported tabs with compatible headers and column layout.",
     "delete_and_retype": "A fully deleted row followed by a newly typed row is a new schedule with new IDs, even for the same patient. Retire the old event under the normal missing-row rules.",
-    "no_inferred_pairing": "Never recover or merge deleted/new rows by name, MRN, date or clinical-field similarity. A missing CalendarEventId on an otherwise verified existing UID may be restored from that UID's trusted local binding.",
+    "no_inferred_pairing": "Never recover or merge deleted/new rows by name, MRN, date or clinical-field similarity. Resolve event IDs locally, preserving legacy associations.",
     "patient_anchor": "After stable schedule/event binding checks, an equal normalized nonblank MRN or name in the trusted previous patient is sufficient. Missing or changed campus MRNs remain source values and are never backfilled; neither anchor matching quarantines the row."
   },
   "source_safety": {
@@ -37,8 +39,9 @@
     ],
     "conflict_group": "Quarantine every row linked by a conflicting UID or CalendarEventId; a conflicting day header quarantines its full day block. Never choose a first-row winner.",
     "orphan_destinations": "While orphan system IDs exist, also quarantine unidentified patient rows that could be move destinations; do not allocate replacement identities by guessing.",
-    "projection": "Mask bounded conflict rows only in a private in-memory planner view, preserving physical row positions and manual layout footprint. Never upload that projection, clear conflicting source cells or apply planned cell writes intersecting quarantined rows.",
-    "partial_cycle": "Healthy rows continue. Any quarantined row or reconciliation failure disables all remaining deletions and resets every missing-row confirmation. Already verified operations remain recorded; cross-event operations are not atomic.",
+    "projection": "Only mask conflicts in a private planner projection. Never upload it or overwrite conflicts. A separate cleanup pass may consume verified residual IDs before replanning.",
+    "cleared_rows": "On a registered full sync, an empty row with unique literal technical IDs can release those IDs after ownership, schema, archive and repeat-read checks. Any clinical or manual content, formula, note, merge, ambiguous ID or unverified event prevents cleanup. Write only conditional single-cell matches and read back. Treat an independent new destination as a new schedule.",
+    "partial_cycle": "An identified row or event failure protects linked schedule IDs, event IDs and aliases only. An unidentifiable broken identity can hold its source tab. Preserve the partial status and previous full-success time. Complete inventory and successful per-event reconciliation count independently of other row failures.",
     "diagnostics": "Report sheet, one-based row, reason and safe field names without patient names, MRNs, raw invalid IDs or clinical values."
   },
   "calendar": {
@@ -47,17 +50,17 @@
     "past_to_current": "When the current source date returns to today/future, resume the original bound event regardless of an old cached past date or protection marker.",
     "current_to_past": "Update the original existing event once, verify Calendar and persist confirmation before skipping it. Never create a missing past event. Naturally elapsed confirmed past schedules require no per-event Calendar requests.",
     "desired_state": "Persist the source-derived desired_resource separately from resource, which represents the most recently confirmed Calendar state; never use an unconfirmed desired date to declare an event historical.",
-    "confirmation": "Save a successfully verified Calendar resource immediately, even if writing CalendarEventId back to Sheets is still pending. Ready state additionally requires the source binding to be verified.",
+    "confirmation": "Save a successfully verified Calendar resource immediately, even if migration-mode writeback to a legacy sheet is still pending. Ready state additionally requires the source binding to be verified.",
     "legacy_pending": "Older pending records without desired_resource have an untrusted resource. GET the original event before past-skipping or retirement, including after restart and when its source row has disappeared.",
     "pending_source_removed": "Do not replay an obsolete desired update after the row disappears. Resolve uncertain pending/deleting state by GET and use the actual owned Calendar event's date for preservation or retirement.",
     "deletion_confirmation_cycles": 2,
-    "deletion_confirmation": "Require two consecutive complete successful Calendar reconciliation cycles with no quarantined rows, complete source identity protection and source-sheet presence. Read-only source observations never increment deletion confirmations; failures/partial cycles reset them, and restart requires fresh consecutive successes.",
+    "deletion_confirmation": "Require two consecutive complete source inventories confirming absence for that event. Preserve any UID or event reference including legacy aliases, quarantined rows, ignored FU and archives. Reset only affected events on local failures. Missing pages without verified archive coverage, incomplete reads, shared failures and restart require fresh confirmations. Observations never increment counters.",
     "deletion_scope": "An ID present anywhere supported, including archives and quarantined source rows, protects its event. Preserve missing-source past or unparseable-date events. Delete only an owned event still dated today/future after final complete-source and owner checks.",
     "conditional_writes": {
       "update_and_delete_header": "If-Match",
       "version_source": "The actual event ETag read from Calendar; production updates/deletes without an ETag are withheld for review.",
       "delete_recheck": "Re-read the source before deletion and GET the event immediately before DELETE; verify source/UID ownership and actual date again, then condition DELETE on that ETag.",
-      "precondition_failed": "HTTP 412 preserves the concurrently changed event, triggers reconciliation in a later cycle, disables remaining deletions and resets confirmations.",
+      "precondition_failed": "HTTP 412 preserves the concurrently changed event, resets its missing count and lets independent events continue. Shared transport, authorization or uncertain mutations halt the cycle.",
       "insert": "Use the deterministic event ID; resolve collisions or uncertain responses by reading the original event, never by inserting a replacement ID."
     }
   },
@@ -72,7 +75,7 @@
     "limits": "This is observed net change between reads, not every edit or an atomic Sheets change log. Observation performs no Calendar calls, ID allocation or deletion confirmation and never implies Calendar success."
   },
   "release": {
-    "core_and_schema": "Pin the compatible 1.3.0 core source independently; do not regenerate or rebuild main/GAS for this monitor-only policy update.",
+    "core_and_schema": "Pin compatible 2.0.0 producer, GAS and monitor schema artifacts independently of the monitor execution policy.",
     "monitor_manifest": "Pin policy_version and its full policy_revision source commit separately from contract_version and gas_revision, which pin the shared schema/core.",
     "runtime_updates": "Ship the reviewed policy with the monitor release; never download a latest policy during execution."
   }

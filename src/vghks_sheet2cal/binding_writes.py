@@ -137,8 +137,13 @@ def resolve_binding_anchors(plan, book, patients, metadata_items):
         location = metadata.get("location", {})
         dimensions = location.get("dimensionRange", {})
         sid, row = dimensions.get("sheetId"), dimensions.get("startIndex")
+        # Sheets may omit a zero-valued sheetId in a returned DimensionRange.
+        # Only infer zero for an anchor planned on tab zero. Explicit null is invalid.
+        if "sheetId" not in dimensions and original["sheet_id"] == 0:
+            sid = 0
         if (not _positive_id(metadata.get("metadataId")) or metadata.get("visibility") != "DOCUMENT"
                 or location.get("locationType") != "ROW" or dimensions.get("dimension") != "ROWS"
+                or type(sid) is not int or sid < 0
                 or type(row) is not int or row < 1 or dimensions.get("endIndex") != row + 1):
             issues.append(_issue(diagnostic))
             continue

@@ -41,6 +41,39 @@ def spreadsheet_id(value):
         raise ValueError("請輸入 Google 試算表網址或代碼。")
     return result
 
+# Keep the existing 40k-cell budget even for unusually wide tabs. Short
+# ranges can share a request without skipping the last rows of any month.
+_MONITOR_CELLS = 40_000
+_MONITOR_RANGES = 12
+_MONITOR_ROWS = 400
+
+
+def _monitor_batches(sheets):
+    ranges, expected, remaining = [], {}, _MONITOR_CELLS
+    for sheet in sheets:
+        p = sheet["properties"]
+        grid = p.get("gridProperties", {})
+        columns, rows = grid.get("columnCount", 0), grid.get("rowCount", 0)
+        if columns > 1000:
+            raise SheetError("刀表分頁超過 1,000 欄，請確認選擇的是手術刀表。")
+        if columns < 1 or rows < 1:
+            raise SheetError("刀表分頁缺少有效的列欄範圍，停止本輪核對。")
+        title, last = p["title"].replace("'", "''"), column_name(columns - 1)
+        start = 0
+        while start < rows:
+            if len(ranges) >= _MONITOR_RANGES or remaining < columns:
+                yield ranges, expected
+                ranges, expected, remaining = [], {}, _MONITOR_CELLS
+            length = min(_MONITOR_ROWS, rows - start, remaining // columns)
+            end = start + length
+            ranges.append(("ranges", f"'{title}'!A{start + 1}:{last}{end}"))
+            expected[p["sheetId"], start] = length
+            remaining -= length * columns
+            start = end
+    if ranges:
+        yield ranges, expected
+
+
 class SheetsClient:
     def __init__(self, key, session):
         self.key, self.session = key, session
@@ -123,7 +156,11 @@ class SheetsClient:
         return self._read(managed=True, all_tabs=True)
 
     def _read(self, *, managed, all_tabs=False, monitor=False):
-        meta = self.request("GET", params={"fields": "spreadsheetId,properties,sheets(properties,protectedRanges,charts,conditionalFormats),developerMetadata,namedRanges"})
+        # Embedded chart definitions are not used for event or identity checks.
+        # Retain protection, rules, merges, and all technical/clinical fields.
+        charts = "" if monitor else ",charts"
+        meta = self.request("GET", params={"fields": (
+            f"spreadsheetId,properties,sheets(properties,protectedRanges{charts},conditionalFormats),developerMetadata,namedRanges")})
         sheets = [s for s in meta.get("sheets", []) if all_tabs or
                   re.fullmatch(r"\d{6}", s["properties"]["title"]) or managed and
                   (s["properties"]["title"] in {"FU", "All", "__VGHKS_SYNC_STATE"}
@@ -191,39 +228,48 @@ class SheetsClient:
         Native write/archive readers remain separate. Technical setup only
         writes narrow values or uses native column moves, preserving other styles.
         """
-        pending, indexed = [], {sheet["properties"]["sheetId"]: sheet for sheet in sheets}
+        # Google may omit zero-valued fields, including FU's sheetId.
+        indexed = {sheet["properties"].setdefault("sheetId", 0): sheet for sheet in sheets}
+        if not indexed:
+            raise SheetError("未讀取到任何刀表分頁，停止本輪核對。")
+        if len(indexed) != len(sheets) or any(type(sid) is not int or sid < 0 for sid in indexed):
+            raise SheetError("刀表分頁識別重複或無效，停止本輪核對。")
         blocks = {sid: [] for sid in indexed}
         for sheet in sheets:
-            p = sheet["properties"]
             sheet.update(rows=[], merges=[], column_widths=[], row_metadata=[])
-            grid = p.get("gridProperties", {})
-            columns = grid.get("columnCount", 0)
-            if columns > 1000:
-                raise SheetError("刀表分頁超過 1,000 欄，請確認選擇的是手術刀表。")
-            if not columns:
-                continue
-            title, last = p["title"].replace("'", "''"), column_name(columns - 1)
-            for start in range(1, grid["rowCount"] + 1, 400):
-                end = min(start + 399, grid["rowCount"])
-                pending.append((f"'{title}'!A{start}:{last}{end}", (end - start + 1) * columns))
         # A strikethrough may come from user format, rich text or a rule.
         values = "userEnteredValue,effectiveValue,formattedValue,note,textFormatRuns,userEnteredFormat(textFormat(strikethrough)),effectiveFormat(textFormat(strikethrough))"
-        fields = f"sheets(properties(sheetId),merges,data(startRow,startColumn,columnMetadata(pixelSize,hiddenByUser),rowMetadata(pixelSize,hiddenByUser),rowData(values({values}))))"
-        while pending:
-            ranges, cells = [], 0
-            while pending and len(ranges) < 4:
-                if ranges and cells + pending[0][1] > 40000:
-                    break
-                selected, count = pending.pop(0)
-                ranges.append(("ranges", selected))
-                cells += count
+        fields = ("sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)),merges,"
+                  "data(startRow,startColumn,columnMetadata(pixelSize,hiddenByUser),"
+                  f"rowMetadata(pixelSize,hiddenByUser),rowData(values({values}))))")
+        for ranges, expected in _monitor_batches(sheets):
             result = self.request("GET", params=[*ranges, ("fields", fields)])
             for part in result.get("sheets", []):
-                sid = part.get("properties", {}).get("sheetId", 0)
-                if sid not in indexed:
+                props = part.get("properties", {})
+                sid = props.get("sheetId", 0)
+                if type(sid) is not int or sid not in indexed:
                     raise SheetError("Google 回傳未預期的分頁，停止本輪核對。")
-                blocks[sid].extend(part.get("data", []))
-                indexed[sid]["merges"] = part.get("merges", [])
+                sheet = indexed[sid]
+                original = sheet["properties"]
+                grid = original["gridProperties"]
+                if (props.get("title", original["title"]) != original["title"]
+                        or any(props.get("gridProperties", {}).get(key, grid[key]) != grid[key]
+                               for key in ("rowCount", "columnCount"))):
+                    raise SheetUnavailable("讀取期間刀表分頁已變動，稍後重新核對。")
+                # A blank tail can legitimately have startRow and no rowData.
+                # An omitted GridData block must never look like a deletion.
+                for block in part.get("data", []):
+                    start = block.get("startRow", 0)
+                    length = expected.pop((sid, start), None) if type(start) is int else None
+                    if (length is None or block.get("startColumn", 0) != 0
+                            or len(block.get("rowData", [])) > length):
+                        raise SheetUnavailable("Google 回傳的刀表範圍不符，停止本輪核對。")
+                    blocks[sid].append(block)
+                for merge in part.get("merges", []):
+                    if merge not in sheet["merges"]:
+                        sheet["merges"].append(merge)
+            if expected:
+                raise SheetUnavailable("Google 未回傳完整刀表範圍，停止本輪核對。")
         for sid, data in blocks.items():
             sheet = indexed[sid]
             for block in data:
@@ -235,6 +281,8 @@ class SheetsClient:
                 if block.get("columnMetadata"):
                     sheet["column_widths"] = block["columnMetadata"]
                 dimensions = block.get("rowMetadata", [])
+                if not dimensions:
+                    continue
                 while len(sheet["row_metadata"]) < start + len(dimensions):
                     sheet["row_metadata"].append({})
                 sheet["row_metadata"][start:start + len(dimensions)] = dimensions

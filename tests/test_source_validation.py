@@ -244,7 +244,7 @@ class SourceValidationTests(unittest.TestCase):
         sheet = monthly(ids=False)
         sheet["rows"][0].extend([{}, {}, {}, {}, {}])
         sheet["properties"]["gridProperties"]["columnCount"] = 24
-        # Add UID only; the worker will need to choose a new event-ID column.
+        # The worker must not reserve a spare event-ID column.
         sheet["rows"][0].append(cell("ScheduleSyncId"))
         uid_column = len(sheet["rows"][0]) - 1
         for index in (1, 2, 3, 4):
@@ -257,7 +257,8 @@ class SourceValidationTests(unittest.TestCase):
         result = project_source(book)
         plan = self.assert_projection_plans(result)
         _, cols = headers(plan["book"]["sheets"][0])
-        self.assertGreater(cols["CalendarEventId"], 19)
+        self.assertNotIn("CalendarEventId", cols)
+        self.assertEqual(cols["ScheduleSyncId"], uid_column)
         self.assertEqual(result["blocked_rows"], {(1, 2), (1, 4)})
         client = MemorySheets(book)
         client.write(plan["requests"])

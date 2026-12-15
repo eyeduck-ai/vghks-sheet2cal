@@ -247,6 +247,37 @@ class DeletedAndNewRowsTests(unittest.TestCase):
                 finally:
                     monitor.close()
 
+    def test_cleared_fu_respects_disabled_fu_and_then_releases_only_technical_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            monitor, sheets, calendar = prepared(directory, workbook(tab("FU", sid=0)))
+            monitor.today = lambda: TODAY
+            try:
+                self.assertTrue(monitor.run_once()["ok"])
+                original, sheet, source = locate(sheets, REMOVED_UID)
+                uid, eid = original["uid"], original["event_id"]
+                moved = copy.deepcopy(source)
+                for label in ("CalendarEventId", "ScheduleSyncId"):
+                    moved[original["cols"][label]] = {}
+                sheet["rows"][original["row"]] = row(FU_HEADERS, ScheduleSyncId=uid, CalendarEventId=eid)
+                sheet["rows"].append(moved)
+                before = sheets.read_all()
+                monitor.configure({"include_fu": False})
+                self.assertFalse(monitor.run_once()["ok"])
+                self.assertEqual(sheets.book, before)
+                monitor.configure({"include_fu": True})
+                first = monitor.run_once()
+                self.assertTrue(first["ok"], first)
+                self.assertEqual((first["updated"], first["cleared_rows"], first["deleted"]), (1, 1, 0))
+                self.assertEqual(clinical_projection(sheets.book), clinical_projection(before))
+                new = scan(sheets.book)["patients"][-1]
+                self.assertNotEqual(new["uid"], uid)
+                self.assertNotEqual(new["event_id"], eid)
+                self.assertEqual(monitor.run_once()["deleted"], 1)
+                self.assertIn(new["event_id"], calendar.events)
+                self.assertNotIn(eid, calendar.events)
+            finally:
+                monitor.close()
+
     def test_orphan_or_duplicate_ids_hold_related_rows_while_healthy_row_updates(self):
         for kind in ("MONTHLY", "FU"):
             for conflict in ("orphan", "duplicate_uid", "duplicate_event"):
@@ -263,6 +294,7 @@ class DeletedAndNewRowsTests(unittest.TestCase):
                             for index in range(len(source)):
                                 if index not in {uid_col, eid_col}:
                                     source[index] = {}
+                            source[original["cols"]["Plan"]] = cell("尚未清空的資料")
                             copied[uid_col], copied[eid_col] = {}, {}
                         elif conflict == "duplicate_uid":
                             copied[eid_col] = {}

@@ -138,7 +138,8 @@ class GoogleHTTPTests(unittest.TestCase):
         client, session, _ = self.client(SheetsClient)
         session.request.side_effect = [Mock(status_code=200, ok=True, json=Mock(return_value={"sheets": [
             {"properties": {"sheetId": 1, "title": "202610", "gridProperties": {"columnCount": 24, "rowCount": 10}},
-             "conditionalFormats": [{}]}]})), response(200)]
+             "conditionalFormats": [{}]}]})), Mock(status_code=200, ok=True, json=Mock(return_value={
+                "sheets": [{"properties": {"sheetId": 1}, "data": [{}]}]}))]
         client.read_for_monitor()
         fields = dict(session.request.call_args.kwargs["params"])["fields"]
         self.assertIn("userEnteredValue", fields)

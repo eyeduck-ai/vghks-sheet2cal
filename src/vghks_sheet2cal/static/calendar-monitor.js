@@ -14,6 +14,11 @@ function elapsed(seconds) {
   return seconds >= 86400 ? `${Math.floor(seconds / 86400)} 天` : seconds >= 3600 ? `${Math.floor(seconds / 3600)} 小時` : seconds >= 60 ? `${Math.floor(seconds / 60)} 分鐘` : "不到 1 分鐘";
 }
 function paintRowIssues(issues = []) {
+  const copies = issues.filter(i => (i.reasons || []).some(r => ["duplicate_sync_id", "copy_review"].includes(r)));
+  const warning = byId("copy-warning");
+  const text = copies.length ? `有 ${copies.length} 列無法分辨原排程和副本，已保留原事件。請核對下方列號。若兩列都要保留，請只將副本的可見資料貼到新空列，再刪除多餘的重複列。` : "";
+  warning.hidden = !text;
+  if (warning.textContent !== text) warning.textContent = text;
   byId("row-issues-panel").hidden = issues.length === 0;
   byId("row-issues").replaceChildren(...issues.map(issue => {
     const li = document.createElement("li");

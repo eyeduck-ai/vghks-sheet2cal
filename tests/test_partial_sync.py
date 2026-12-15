@@ -166,7 +166,7 @@ class PartialSyncTests(unittest.TestCase):
                 finally:
                     monitor.close()
 
-    def test_partial_round_resets_deletion_confirmation_and_retains_success_time(self):
+    def test_partial_round_continues_independent_confirmation_and_retains_success_time(self):
         with tempfile.TemporaryDirectory() as directory:
             monitor, sheets, calendar = prepared(directory, sample_book())
             try:
@@ -180,19 +180,17 @@ class PartialSyncTests(unittest.TestCase):
                 before_success = monitor.store.get("config", "settings")["last_success"]
                 change(sheets, "b" * 32, **{"病歷號": "99999", "姓名": "合成他人"})
                 change(sheets, "d" * 32, **{"Plan": "合成更新"})
-                for _ in range(2):
+                for expected in (1, 0):
                     result = monitor.run_once()
                     self.assertTrue(result["partial"])
-                    self.assertEqual(calendar.deletes, 0)
-                    self.assertFalse(monitor.last_scan_ok)
-                    self.assertEqual(monitor.store.get("event", deleted_uid)["missing"], 0)
-                    self.assertEqual(monitor.store.get("scan", "last"), before_scan)
+                    self.assertFalse(result["deletion_hold"])
+                    self.assertEqual(result["deleted"], expected)
+                    self.assertTrue(monitor.last_inventory_ok)
+                    self.assertEqual(monitor.store.get("event", deleted_uid)["status"], "deleted")
+                    self.assertEqual(monitor.store.get("scan", "last")["sheet_ids"], before_scan["sheet_ids"])
                     self.assertEqual(monitor.store.get("config", "settings")["last_success"], before_success)
                 monitor = restart(monitor, directory, sheets, calendar)
                 change(sheets, "b" * 32, **{"病歷號": "00001", "姓名": "合成甲"})
-                self.assertTrue(monitor.run_once()["ok"])
-                self.assertEqual(calendar.deletes, 0)
-                self.assertEqual(monitor.store.get("event", deleted_uid)["missing"], 1)
                 self.assertTrue(monitor.run_once()["ok"])
                 self.assertEqual(calendar.deletes, 1)
                 self.assertNotIn(removed["event_id"], calendar.events)

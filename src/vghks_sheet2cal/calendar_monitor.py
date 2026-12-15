@@ -35,12 +35,15 @@ from .calendar_sync import (
     schedule_in_calendar_range,
     schedule_requires_reconciliation,
 )
+from .cleared_rows import cleanup_candidates, verify_cleared
+from .copied_rows import confirmed_origins, plan_copies, replacement_requests, verify_copies
 from .google_http import GoogleServiceError
 from .google_sheets import GoogleSettings, SheetError, SheetsClient, spreadsheet_id
 from .host_registration import current_host_id
 from .locking import lock_file
 from .monitor_policy import DELETION_CONFIRMATION_CYCLES, OBSERVATION_SECONDS, POLICY_VERSION
 from .portable_credentials import seal, unseal
+from .retirement import aliases, missing_tabs, protected_events, referenced
 from .settings import TAIPEI, timestamp
 from .source_journal import SourceJournal
 from .source_validation import project_source
@@ -56,6 +59,11 @@ class RowSyncError(ValueError):
 def row_issue(item, exc, code="row_conflict"):
     return {"uid": item["uid"], "sheet": item["sheet"], "row": item["row"] + 1,
             "code": code, "message": str(exc)}
+
+
+def awaiting_mrn(item, old):
+    """A schedule ID alone does not make a name-only draft a Calendar binding."""
+    return not item["mrn"] and not item["event_id"] and (not old or old.get("status") == "deleted")
 
 
 class MonitorStore:
@@ -157,6 +165,7 @@ class CalendarMonitor:
         self.today = today or (lambda: datetime.now(TAIPEI).date())
         self.store = MonitorStore(directory)
         self.journal = SourceJournal(self.store)
+        self._copy_review = set()
         self.api_usage = None
         self.usage_project = ""
         raw_key = self.store.key()
@@ -171,7 +180,7 @@ class CalendarMonitor:
         self.status.update(self.store.get("health", "last") or {})
         self.status["running"] = False
         self.pause_epoch = self.active_epoch = 0
-        self.last_scan_ok = False
+        self.last_inventory_ok = False
         self.launch_token = secrets.token_urlsafe(32)
         self.session_token = secrets.token_urlsafe(32)
         self.csrf_token = secrets.token_urlsafe(32)
@@ -273,7 +282,7 @@ class CalendarMonitor:
                       and (old.get("frozen_past") or not in_calendar_range(old.get("resource"), self.today()))}
         bound = {old["uid"] for old in previous if old.get("status") != "deleted"}
         bound.update(uid for uid, state in read_sync_state(book)["states"].items() if state.get("mrn_hash"))
-        view = project_source(book, bound_patient_uids=bound - historical)
+        view = project_source(book, bound_patient_uids=bound - historical, copy_review=self._copy_review)
         bound_sheets = {old["sheet_id"] for old in previous if old.get("status") != "deleted"}
         for sheet in book.get("sheets", []):
             if sheet["properties"]["sheetId"] not in bound_sheets:
@@ -282,7 +291,7 @@ class CalendarMonitor:
                 _, cols = headers(sheet)
             except ValueError:
                 continue
-            if {"ScheduleSyncId", "CalendarEventId"} - cols.keys():
+            if "ScheduleSyncId" not in cols:
                 view["global_issues"].append(f"{sheet['properties']['title']} 既有綁定分頁的系統欄標題遺失，原事件保留。")
         return view
 
@@ -291,8 +300,11 @@ class CalendarMonitor:
         result = scan(view["book"], include_fu)
         result["issues"] = list(dict.fromkeys(view["global_issues"] + result["issues"]))
         result["row_issues"].extend(view["row_issues"])
-        result["identities"].update(view["active_uids"])
-        result["blocked_uids"] = view["blocked_uids"]
+        result["identities"].update(view["active_uids"] | self._copy_review)
+        result["blocked_uids"] = view["blocked_uids"] | self._copy_review
+        result["event_ids"] = view["active_event_ids"]
+        for key in ("months", "archives", "unresolved_sheets"):
+            result[key] = view[key]
         return result
 
     def _observe(self, book, *, phase="source"):
@@ -301,14 +313,114 @@ class CalendarMonitor:
         self._status(source_observation=observed, source_observation_error="")
         return observed
 
-    def _migrate(self, sheets, book):
+    def _clear_empty_rows(self, sheets, calendar, book, view, config):
+        from .sheet_archive_lock import assert_archive_available
+
+        previous = self.store.get("scan", "last") or {}
+        present = {sheet["properties"]["sheetId"] for sheet in book["sheets"]}
+        if not set(previous.get("sheet_ids", [])) <= present:
+            return book, 0
+        events = self.store.all("event")
+        candidates = cleanup_candidates(book, view, events, config["include_fu"])
+        confirmed = []
+        for item in candidates:
+            self._checkpoint()
+            if item.event_id:
+                try:
+                    actual = calendar.get(item.event_id)
+                    if actual is not None:
+                        self._require_event_owner(actual, item.uid)
+                except RowSyncError:
+                    continue
+                except CalendarError as exc:
+                    if exc.code != "row_rejected":
+                        raise
+                    continue
+            confirmed.append(item)
+        if not confirmed:
+            return book, 0
+
+        # Fingerprints omit computed values. Re-run the raw all-column check
+        # as well, so e.g. a new spill result prevents consuming an ID.
+        self._assert_owner(sheets)
+        fresh = self._read_monitor(sheets)
+        self._require_owner(fresh, config)
+        assert_archive_available(fresh)
+        if (fingerprint(fresh) != fingerprint(book)
+                or cleanup_candidates(fresh, self._source_view(fresh), events, config["include_fu"]) != candidates):
+            raise ValueError("清理前刀表有變動，本輪保留原列與日曆，待下輪核對。")
+        self._checkpoint()
+        sheets.write([req for item in confirmed for req in item.requests()])
+        result = self._read_monitor(sheets)
+        self._require_owner(result, config)
+        assert_archive_available(result)
+        self._observe(result, phase="cleared_rows")
+        verify_cleared(result, self._source_view(result), confirmed)
+        for item in confirmed:
+            old = self.store.get("event", item.uid)
+            if old and old.get("missing"):
+                # Its ID was present at the beginning of this scan.
+                self.store.save("event", item.uid, {**old, "missing": 0})
+        return result, len(confirmed)
+
+    def _split_copies(self, sheets, book, view, config):
+        """Only verified full reconciliations may establish or consume copy evidence."""
+        from .sheet_archive_lock import assert_archive_available
+
+        prior = self.store.get("scan", "last") or {}
+        pending = (self.store.get("binding", "copy_pending") or {}).get("plans", [])
+        held = []
+        if pending:
+            # Never mint twice after losing a write response. Keep an
+            # unverified group isolated even if one member has gone missing.
+            current = self._scan_source(book, config["include_fu"])
+            for group in pending:
+                generated = {c["new"] for c in group["copies"]}
+                if generated & view["active_uids"] and not verify_copies(book, current, [group]):
+                    held.append(group)
+                    self._copy_review.update(generated | {group["uid"]})
+            self.store.save("binding", "copy_pending", {"plans": held})
+            if held:
+                view = self._source_view(book)
+        if not any("duplicate_sync_id" in i["reasons"] for i in view["row_issues"]):
+            return book, 0
+        available = {s["properties"]["sheetId"] for s in book["sheets"]}
+        if not set(prior.get("sheet_ids", [])) <= available:
+            return book, 0
+        events = {old["uid"]: old for old in self.store.all("event")}
+        origins = prior.get("origins", {})
+        plans = plan_copies(book, view, origins, events, config["include_fu"])
+        if not plans:
+            return book, 0
+        self._identity_plan(book, view)
+        self._assert_owner(sheets)
+        fresh = self._read_monitor(sheets)
+        self._require_owner(fresh, config)
+        assert_archive_available(fresh)
+        if (fingerprint(fresh) != fingerprint(book)
+                or plan_copies(fresh, self._source_view(fresh), origins, events, config["include_fu"]) != plans):
+            raise ValueError("複製排程在核對時有變動，未改寫識別碼，等待下一輪確認。")
+        from .sheet_sync_state import read_sync_state
+
+        reserved = view["active_uids"] | set(events) | set(read_sync_state(fresh)["states"])
+        requests = replacement_requests(plans, reserved)
+        self._checkpoint()
+        self.store.save("binding", "copy_pending", {"plans": held + plans})
+        sheets.write(requests)
+        result = self._read_monitor(sheets)
+        self._require_owner(result, config)
+        assert_archive_available(result)
+        self._observe(result, phase="copy_repair")
+        if not verify_copies(result, self._scan_source(result, config["include_fu"]), plans):
+            raise ValueError("複製排程回讀與預期不符，保留待核對狀態，本輪未操作日曆。")
+        self.store.save("binding", "copy_pending", {"plans": held})
+        return result, len(requests)
+
+    def _identity_plan(self, book, view):
         from .sheet_archive_lock import assert_archive_available
         from .sheet_identity import plan_identity_setup
 
         assert_archive_available(book)
-        # Structural identity faults are quarantined in an in-memory view.
-        # No quarantined source values are cleared or selected as a winner.
-        view = self._source_view(book)
         if view["global_issues"]:
             raise ValueError("；".join(view["global_issues"][:8]))
         plan = plan_identity_setup(view["book"], include_archives=True)
@@ -318,7 +430,11 @@ class CalendarMonitor:
         if expected["issues"]:
             raise ValueError("；".join(expected["issues"][:8]))
         self._validate_bindings(plan["book"], expected)
-        requests_ = plan["requests"]
+        return plan["requests"], expected
+
+    def _migrate(self, sheets, book, *, view=None):
+        view = view or self._source_view(book)
+        requests_, expected = self._identity_plan(book, view)
         for request in requests_:
             bounds = request.get("updateCells", {}).get("range")
             if bounds and any(sid == bounds["sheetId"] and bounds.get("startRowIndex", 0) <= row < bounds["endRowIndex"]
@@ -350,10 +466,11 @@ class CalendarMonitor:
         config = self.store.get("config", "settings")
         patient_ids = {item["uid"] for item in snapshot["patients"]}
         header_ids = snapshot["identities"] - patient_ids - snapshot["archive_ids"] - snapshot.get("blocked_uids", set())
-        historical_ids = {old["uid"] for old in self.store.all("event")
+        cached = {old["uid"]: old for old in self.store.all("event")}
+        historical_ids = {old["uid"] for old in cached.values()
                           if old.get("status") != "pending"
                           and (old.get("frozen_past") or not in_calendar_range(old.get("resource"), self.today()))}
-        bound_ids = {old["uid"] for old in self.store.all("event") if old.get("status") != "deleted"}
+        bound_ids = {old["uid"] for old in cached.values() if old.get("status") != "deleted"}
         bound_ids.update(uid for uid, state in shared["states"].items() if state.get("mrn_hash"))
         bound_ids -= historical_ids
         if header_ids & bound_ids:
@@ -361,7 +478,9 @@ class CalendarMonitor:
         issues = list(snapshot.get("row_issues", []))
         quarantined = {issue["uid"] for issue in issues}
         for item in snapshot["patients"]:
-            old = self.store.get("event", item["uid"])
+            old = cached.get(item["uid"])
+            if awaiting_mrn(item, old):
+                continue
             if item["date"] and not schedule_requires_reconciliation(item, self.today(), old):
                 continue
             if item["uid"] in quarantined:
@@ -501,6 +620,12 @@ class CalendarMonitor:
                 row_issues = self._validate_bindings(plan["book"], snapshot) if not snapshot["issues"] else []
                 cutoff = self.today()
                 today = cutoff.isoformat()
+                eligible = 0
+                cached = {old["uid"]: old for old in self.store.all("event")}
+                for item in snapshot["patients"]:
+                    old = cached.get(item["uid"])
+                    if not awaiting_mrn(item, old) and schedule_requires_reconciliation(item, cutoff, old):
+                        eligible += 1
                 return {"ok": not plan["issues"] and not snapshot["issues"] and not row_issues and (not owner or matched),
                         "issues": plan["issues"] + snapshot["issues"],
                         "row_issues": row_issues,
@@ -508,8 +633,7 @@ class CalendarMonitor:
                         "monthly_rows": sum(p["kind"] == "MONTHLY" for p in snapshot["patients"]),
                         "fu_rows": sum(p["kind"] == "FU" for p in snapshot["patients"]),
                         "scope_from": today,
-                        "eligible_rows": sum(schedule_requires_reconciliation(
-                            p, cutoff, self.store.get("event", p["uid"])) for p in snapshot["patients"]),
+                        "eligible_rows": eligible,
                         "owner_registered": bool(owner), "owner_matches": matched,
                         "calendar_readable": True}
         finally:
@@ -629,6 +753,8 @@ class CalendarMonitor:
 
     def _sync_item(self, sheets, calendar, item, config, now):
         old = self.store.get("event", item["uid"])
+        if awaiting_mrn(item, old):
+            return None, None, 0
         eid = self._binding(item, old, config)
         try:
             expected = resource(item, config["spreadsheet_id"])
@@ -649,8 +775,15 @@ class CalendarMonitor:
             "status": "pending", "missing": 0, "updated_at": now}
         if old and old.get("legacy_event_id"):
             pending["legacy_event_id"] = old["legacy_event_id"]
-        self.store.save("event", item["uid"], pending)
         actual = calendar.get(eid)
+        # A pending insert may or may not have reached Calendar. Reconcile an
+        # existing event, but never create or recreate one without an MRN.
+        if not item["mrn"]:
+            if not actual:
+                return None, None, 0
+            if not old and not calendar_binding_compatible(item, {"resource": actual}):
+                raise RowSyncError("缺少病歷號且無法核對原事件姓名，保留原事件。")
+        self.store.save("event", item["uid"], pending)
         if not schedule_in_calendar_range(item, self.today()) and actual is None:
             self.store.save("event", item["uid"], {**pending, "resource": None, "status": "historical",
                                                    "confirmed_absent": True, "confirmed_at": timestamp()})
@@ -692,7 +825,10 @@ class CalendarMonitor:
         pending.update(resource=expected, confirmed_at=timestamp(), identity=item["identity"],
                        patient={"mrn": item["mrn"], "name": item["name"]})
         self.store.save("event", item["uid"], pending)
-        binding = (item, eid) if item["event_id"] != eid else None
+        # Keep the legacy writer only for sheets that explicitly retain
+        # their old technical column during the staged migration. On a
+        # UID-only sheet SQLite is the sole binding store.
+        binding = (item, eid) if "CalendarEventId" in item["cols"] and item["event_id"] != eid else None
         ready = {key: value for key, value in pending.items() if key != "desired_resource"}
         ready.update(event_id=eid, identity=item["identity"], patient={"mrn": item["mrn"], "name": item["name"]},
                      resource=expected, confirmed_at=timestamp(), status="ready")
@@ -701,7 +837,9 @@ class CalendarMonitor:
     def _prepare_retirement(self, calendar, old, snapshot, deletion_safe):
         """Resolve uncertain mutations before using dates to protect/delete an absent row."""
         uid = old["uid"]
-        if uid in snapshot["identities"]:
+        refs = snapshot["protected_events"]
+        if (uid in snapshot["identities"] or aliases(old) & refs
+                or old["sheet_id"] in snapshot["unresolved_sheets"]):
             if old.get("missing"):
                 self.store.save("event", uid, {**old, "missing": 0})
             return None, 0
@@ -710,6 +848,9 @@ class CalendarMonitor:
         actual = None
         if old.get("status") in {"pending", "deleting"}:
             actual = calendar.get(old["event_id"])
+            if referenced(actual, refs):
+                self._reset_one(uid)
+                return None, 0
             if actual is None:
                 self.store.save("event", uid, {**old, "resource": None, "status": "deleted", "missing": 0,
                                                "confirmed_at": timestamp()})
@@ -724,17 +865,19 @@ class CalendarMonitor:
                 self.store.save("event", uid, {**old, "status": "historical", "frozen_past": True, "missing": 0})
                 return None, 1
             return None, 0
-        previous = self.store.get("scan", "last") or {}
+        # A cached resource may exclude the Google-generated iCalUID. When
+        # such aliases appear in the source, check them from the first cycle.
         source_present = old["sheet_id"] in snapshot["sheet_ids"]
-        # A real row delete can happen before/after a cross-tab move; never
-        # infer removal while any formerly observed sheet is absent.
-        all_sheets_present = set(previous.get("sheet_ids", [])) <= snapshot["sheet_ids"]
-        prior = old.get("missing", 0) if self.last_scan_ok else 0
-        count = prior + 1 if deletion_safe and source_present and all_sheets_present else 0
+        prior = old.get("missing", 0) if self.last_inventory_ok else 0
+        count = prior + 1 if deletion_safe and source_present else 0
+        if count and actual is None and (count >= DELETION_CONFIRMATION_CYCLES or snapshot["has_legacy"]):
+            actual = calendar.get(old["event_id"])
+        if referenced(actual, refs):
+            self._reset_one(uid)
+            return None, 0
         self.store.save("event", uid, {**old, "missing": count})
         if count < DELETION_CONFIRMATION_CYCLES:
             return None, 0
-        actual = calendar.get(old["event_id"])
         if actual and not in_calendar_range(actual, self.today()):
             self.store.save("event", uid, {**old, "resource": actual, "status": "historical",
                                            "frozen_past": True, "missing": 0, "confirmed_at": timestamp()})
@@ -746,12 +889,26 @@ class CalendarMonitor:
             return None, 0
         return {"old": old, "missing": count}, 0
 
-    def _apply_retirement(self, sheets, calendar, plan, final_book):
+    def _apply_retirement(self, sheets, calendar, plan, final_book, final):
+        from .sheet_archive_lock import assert_archive_available
+
         old, count = plan["old"], plan["missing"]
         uid = old["uid"]
-        if fingerprint(self._read_monitor(sheets)) != fingerprint(final_book):
+        fresh = self._read_monitor(sheets)
+        self._require_owner(fresh, self.store.get("config", "settings"))
+        assert_archive_available(fresh)
+        if fingerprint(fresh) != fingerprint(final_book):
             raise ValueError("刪除前刀表有新變動，本輪保留事件，待下輪重新確認。")
+        # Formulas and spill results may change without changing fingerprint.
+        view = self._source_view(fresh)
+        if (view["global_issues"] or view["active_uids"] != final["identities"]
+                or view["active_event_ids"] != final["event_ids"]
+                or view["unresolved_sheets"] - final["unresolved_sheets"]):
+            raise ValueError("刪除前排程或事件識別已改變，本輪停止刪除，待下輪核對。")
         actual = calendar.get(old["event_id"])
+        if referenced(actual, final["protected_events"]):
+            self._reset_one(uid)
+            return 0
         if actual is None:
             self.store.save("event", uid, {**old, "status": "deleted", "confirmed_at": timestamp()})
             return 0
@@ -776,6 +933,19 @@ class CalendarMonitor:
         private = actual.get("extendedProperties", {}).get("private", {})
         if private.get("vghksSyncId") != uid or private.get("vghksSource") != config["spreadsheet_id"]:
             raise RowSyncError("待核對事件無法確認擁有權；原事件保留，請核對綁定。")
+
+    def _reset_one(self, uid):
+        current = self.store.get("event", uid)
+        if current and current.get("missing"):
+            self.store.save("event", uid, {**current, "missing": 0})
+
+    def _retirement_issue(self, old, exc, row_issues):
+        if isinstance(exc, CalendarError) and exc.code not in {"event_changed", "row_rejected"}:
+            raise exc
+        self._reset_one(old["uid"])
+        source = old.get("source", {})
+        row_issues.append({"uid": old["uid"], "sheet": source.get("sheet", ""), "row": source.get("row", 0),
+                           "code": getattr(exc, "code", "event_owner"), "message": str(exc)})
 
     def _reset_missing(self):
         for old in self.store.all("event"):
@@ -807,23 +977,35 @@ class CalendarMonitor:
                 book = self._read_monitor(sheets)
                 self._require_owner(book, config)
                 observation = self._observe(book)
-                book = self._migrate(sheets, book)
+                self._copy_review.clear()
+                view, cleared = self._source_view(book), 0
+                book, copies = self._split_copies(sheets, book, view, config)
+                if copies or self._copy_review:
+                    view = self._source_view(book)
+                if any("orphan_sync_id" in issue["reasons"] or "orphan_event_id" in issue["reasons"]
+                       for issue in view["row_issues"]):
+                    # Validate structure, lock and shared baseline before any ID removal.
+                    self._identity_plan(book, view)
+                    book, cleared = self._clear_empty_rows(sheets, calendar, book, view, config)
+                    if cleared:
+                        view = None  # Re-plan new destinations against the post-cleanup workbook.
+                book = self._migrate(sheets, book, view=view)
                 snapshot = self._scan_source(book, config["include_fu"])
                 if snapshot["issues"]:
                     raise ValueError("；".join(snapshot["issues"][:8]))
-                previous = self.store.get("scan", "last")
-                deletion_safe = bool(previous)
+                previous = self.store.get("scan", "last") or {}
                 # Any absent sheet disables deletion; archived IDs remain protective.
                 # Presence anywhere protects an existing event, even if the
                 # row's type changed and it is no longer an eligible patient.
                 row_issues = self._validate_bindings(book, snapshot)
                 quarantined = {issue["uid"] for issue in row_issues}
                 bindings, completed = [], []
+                cached = {old["uid"]: old for old in self.store.all("event")}
                 for item in snapshot["patients"]:
                     self._checkpoint()
                     if item["uid"] in quarantined:
                         continue
-                    old = self.store.get("event", item["uid"])
+                    old = cached.get(item["uid"])
                     if item["date"] and not schedule_requires_reconciliation(item, self.today(), old):
                         past_skipped += 1
                         continue
@@ -849,16 +1031,21 @@ class CalendarMonitor:
                             self.store.save("event", item["uid"], ready)
                 verified, binding_issues = self._write_bindings(sheets, bindings)
                 row_issues.extend(binding_issues)
-                needs_binding = {item["uid"] for item, _ in bindings}
+                # Already-bound events were persisted immediately above.
                 for uid, ready in completed:
-                    if uid not in needs_binding or uid in verified:
+                    if uid in verified:
                         self.store.save("event", uid, ready)
                 self._checkpoint()
                 # Re-read the complete workbook before considering any disappearance.
+                from .sheet_archive_lock import assert_archive_available
+
                 final_book = self._read_monitor(sheets)
+                self._require_owner(final_book, config)
+                assert_archive_available(final_book)
                 self._observe(final_book, phase="verified_source")
                 final = self._scan_source(final_book, config["include_fu"])
-                if final["issues"] or final["identities"] != snapshot["identities"]:
+                if (final["issues"] or final["identities"] != snapshot["identities"]
+                        or final["sheet_ids"] != snapshot["sheet_ids"]):
                     raise ValueError("同步期間刀表結構或識別有變動，本輪不刪除事件。")
                 final_row_issues = self._validate_bindings(final_book, final)
                 known = {(issue["uid"], issue["sheet"], issue["row"]) for issue in row_issues}
@@ -876,39 +1063,44 @@ class CalendarMonitor:
                     confirmed = self.store.get("event", item["uid"])
                     if current_expected and not matches((confirmed or {}).get("resource"), current_expected):
                         row_issues.append(row_issue(item, "同步期間排程有新變動；其他完成項目保留，此列待下輪核對。", "source_changed"))
-                if row_issues:
+                # Only an incomplete inventory is a workbook-wide deletion
+                # barrier. Row errors remain visible in health and history.
+                lost = missing_tabs(previous, snapshot) | missing_tabs(previous, final)
+                if lost:
                     self._reset_missing()
                 else:
+                    events = self.store.all("event")
+                    final["protected_events"] = protected_events(snapshot, final, events)
+                    final["has_legacy"] = any("@" in eid for eid in final["protected_events"])
+                    final["unresolved_sheets"].update(snapshot["unresolved_sheets"])
                     retirements = []
-                    for old in self.store.all("event"):
+                    for old in events:
                         self._checkpoint()
                         try:
-                            retirement, protected = self._prepare_retirement(calendar, old, final, deletion_safe)
-                        except RowSyncError as exc:
-                            source = old.get("source", {})
-                            row_issues.append({"uid": old["uid"], "sheet": source.get("sheet", ""),
-                                               "row": source.get("row", 0), "code": "event_owner", "message": str(exc)})
-                            self._reset_missing()
-                            break
+                            retirement, protected = self._prepare_retirement(calendar, old, final, bool(previous))
+                        except (RowSyncError, CalendarError) as exc:
+                            self._retirement_issue(old, exc, row_issues)
+                            continue
                         if retirement:
                             retirements.append(retirement)
                         protected_past += protected
-                    if not row_issues:
-                        for retirement in retirements:
-                            self._checkpoint()
-                            try:
-                                deleted += self._apply_retirement(sheets, calendar, retirement, final_book)
-                            except (RowSyncError, CalendarError) as exc:
-                                if isinstance(exc, CalendarError) and exc.code != "event_changed":
-                                    raise
-                                old = retirement["old"]
-                                source = old.get("source", {})
-                                row_issues.append({"uid": old["uid"], "sheet": source.get("sheet", ""),
-                                                   "row": source.get("row", 0), "code": "event_changed", "message": str(exc)})
-                                self._reset_missing()
-                                break
-                        if not row_issues:
-                            self.store.save("scan", "last", {"sheet_ids": sorted(snapshot["sheet_ids"]), "at": now})
+                    for retirement in retirements:
+                        self._checkpoint()
+                        try:
+                            deleted += self._apply_retirement(sheets, calendar, retirement, final_book, final)
+                        except (RowSyncError, CalendarError) as exc:
+                            self._retirement_issue(retirement["old"], exc, row_issues)
+                    origins = confirmed_origins(final_book, final, row_issues)
+                    # Do not learn an ambiguous duplicate as the new original.
+                    # Retain the last proof across observations, partial cycles
+                    # and restarts only while that UID is still in the workbook.
+                    for uid in final["blocked_uids"]:
+                        if uid in previous.get("origins", {}):
+                            origins[uid] = previous["origins"][uid]
+                    self.store.save("scan", "last", {"sheet_ids": sorted(final["sheet_ids"]),
+                                                     "months": final["months"], "origins": origins, "at": now})
+                waiting = sum(1 for event in self.store.all("event")
+                              if event.get("missing") and event.get("status") != "deleted")
             result = {"ok": not row_issues, "partial": bool(row_issues), "row_issues": row_issues,
                       "failed_rows": len(row_issues), "updated": updated, "deleted": deleted, "at": now,
                       "scope_from": self.today().isoformat(), "past_skipped": past_skipped,
@@ -920,18 +1112,35 @@ class CalendarMonitor:
                 result["message"] += f"保留已無排程且已過去或日期不明的事件 {protected_past} 筆。"
             if row_issues:
                 result["failure_code"] = "row_issues"
-                result["message"] = f"部分完成：更新 {updated} 筆，{len(row_issues)} 列待核對；本輪不刪除事件。"
-                if deleted:
-                    result["message"] = f"部分完成：更新 {updated} 筆、已確認刪除 {deleted} 筆；偵測到新問題後停止後續刪除，{len(row_issues)} 列待核對。"
-            self._status(**{k: result[k] for k in ("updated", "deleted", "message", "partial", "row_issues", "failed_rows")}, issues=[])
-            self.last_scan_ok = not row_issues
+                result["message"] = f"部分完成，更新 {updated} 筆、刪除 {deleted} 筆，另有 {len(row_issues)} 列待核對。"
+            result.update(deletion_hold=bool(lost), pending_deletions=waiting)
+            if lost:
+                result.update(ok=False, partial=True, failure_code="missing_sheet")
+                result["message"] = f"部分完成，更新 {updated} 筆，{len(row_issues)} 列待核對。"
+                result["message"] += " 先前的分頁未完整讀取，全部刪除暫停，請核對分頁或年度封存。"
+            elif waiting:
+                result["message"] += f" {waiting} 筆舊事件等待第二輪缺列確認。"
+            conflicts = sum(bool({"duplicate_sync_id", "copy_review"} & set(i.get("reasons", []))) for i in row_issues)
+            if conflicts:
+                result["message"] += f" 有 {conflicts} 列無法確認原排程，請查看下方分頁和列號。"
+            result["copies_assigned"] = copies
+            if copies:
+                result["message"] += f" 已為 {copies} 筆副本配置新排程 ID。"
+            result["cleared_rows"] = cleared
+            if cleared:
+                result["message"] += f" 已清除 {cleared} 個空列的隱藏識別。"
+            self._status(**{k: result[k] for k in (
+                "updated", "deleted", "message", "partial", "row_issues", "failed_rows",
+                "pending_deletions", "deletion_hold", "cleared_rows", "copies_assigned")}, issues=[])
+            self.last_inventory_ok = not lost
         except Exception as exc:
-            self.last_scan_ok = False
+            self.last_inventory_ok = False
             message = str(exc) if isinstance(exc, (ValueError, GoogleServiceError)) else "同步未完成，已保存待核對狀態；請檢查網路與設定。"
             result = {"ok": False, "at": now, "message": message, "updated": updated, "deleted": deleted,
                       "failure_code": getattr(exc, "code", "") or "conflict", "retryable": bool(getattr(exc, "retryable", False)),
                       "partial": False, "row_issues": row_issues, "failed_rows": len(row_issues)}
             self._status(message=message, issues=[message], updated=updated, deleted=deleted, partial=False,
+                         deletion_hold=True, pending_deletions=0, cleared_rows=0, copies_assigned=0,
                          row_issues=row_issues, failed_rows=len(row_issues))
             if result["failure_code"] == "host_conflict":
                 config = self.store.get("config", "settings")

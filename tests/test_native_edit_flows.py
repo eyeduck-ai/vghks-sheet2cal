@@ -83,7 +83,7 @@ class NativeEditFlowTests(unittest.TestCase):
             self.assertFalse(any((bounds["sheetId"], index) in blocked
                                  for index in range(bounds["startRowIndex"], bounds["endRowIndex"])))
 
-    def test_manual_add_and_missing_mrn_get_ids_without_manual_maintenance(self):
+    def test_manual_add_gets_schedule_id_and_waits_for_mrn_for_calendar(self):
         with tempfile.TemporaryDirectory() as directory:
             original = native_book(ids=False)
             monitor, sheets, calendar = self.setup_monitor(directory, ids=False)
@@ -99,11 +99,19 @@ class NativeEditFlowTests(unittest.TestCase):
                 before = clinical(sheets.book)
                 result = monitor.run_once()
                 self.assertTrue(result["ok"], result)
-                self.assertEqual(result["updated"], 1)
+                self.assertEqual(result["updated"], 0)
                 new = next(p for p in scan(sheets.book)["patients"] if p["name"] == "合成新患者")
                 self.assertEqual(new["mrn"], "")
                 self.assertEqual(new["fields"]["醫院"], "")
-                self.assertTrue(new["uid"] and new["event_id"])
+                self.assertTrue(new["uid"])
+                self.assertEqual(new["event_id"], "")
+                self.assertEqual(clinical(sheets.book), before)
+                self.assertEqual(calendar.inserts, 3)
+                set_field(sheets, new["uid"], "病歷號", "00004")
+                before = clinical(sheets.book)
+                self.assertEqual(monitor.run_once()["updated"], 1)
+                new = located(sheets, new["uid"])[0]
+                self.assertTrue(new["event_id"])
                 self.assertEqual(clinical(sheets.book), before)
                 self.assertEqual(calendar.inserts, 4)
                 self.assert_event(sheets, calendar, new["uid"], new["event_id"])
@@ -174,7 +182,7 @@ class NativeEditFlowTests(unittest.TestCase):
             finally:
                 monitor.close()
 
-    def test_visible_range_move_quarantines_orphan_and_all_unidentified_candidates(self):
+    def test_incomplete_move_with_remaining_note_quarantines_orphan_and_unidentified_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
             monitor, sheets, calendar = self.setup_monitor(directory)
             try:
@@ -186,6 +194,7 @@ class NativeEditFlowTests(unittest.TestCase):
                 moved[old["cols"]["CalendarEventId"]] = {}
                 sheets.book["sheets"][0]["rows"][old["row"]] = row(MONTH_HEADERS, **{
                     "ScheduleSyncId": old["uid"], "CalendarEventId": old["event_id"]})
+                sheets.book["sheets"][0]["rows"][old["row"]][old["cols"]["Plan"]] = {"note": "合成殘留註記"}
                 sheets.book["sheets"][0]["rows"].extend([moved, fresh_manual_row("99999", "合成無關新增")])
                 set_field(sheets, "d" * 32, "Plan", "合成健康更新")
                 before, writes = copy.deepcopy(sheets.book), len(sheets.writes)
@@ -238,7 +247,7 @@ class NativeEditFlowTests(unittest.TestCase):
             finally:
                 monitor.close()
 
-    def test_foreign_missing_event_blocks_all_retirements_after_healthy_update(self):
+    def test_foreign_missing_event_blocks_only_its_own_retirement(self):
         with tempfile.TemporaryDirectory() as directory:
             monitor, sheets, calendar = self.setup_monitor(directory)
             try:
@@ -257,16 +266,15 @@ class NativeEditFlowTests(unittest.TestCase):
                 result = monitor.run_once()
                 self.assertTrue(result["partial"], result)
                 self.assertEqual(result["updated"], 1)
-                self.assertEqual(calendar.deletes, 0)
-                self.assertIn(first["event_id"], calendar.events)
+                self.assertEqual(calendar.deletes, 1)
+                self.assertNotIn(first["event_id"], calendar.events)
                 self.assertEqual(calendar.events[later["event_id"]], foreign_before)
-                self.assertEqual(monitor.store.get("scan", "last"), scan_before)
-                for item in (first, later):
-                    self.assertEqual(monitor.store.get("event", item["uid"])["missing"], 0)
+                self.assertEqual(monitor.store.get("scan", "last")["sheet_ids"], scan_before["sheet_ids"])
+                self.assertEqual(monitor.store.get("event", later["uid"])["missing"], 0)
                 calendar.events[later["event_id"]]["extendedProperties"]["private"]["vghksSyncId"] = later["uid"]
                 self.assertTrue(monitor.run_once()["ok"])
-                self.assertEqual(calendar.deletes, 0)
-                self.assertEqual(monitor.run_once()["deleted"], 2)
+                self.assertEqual(calendar.deletes, 1)
+                self.assertEqual(monitor.run_once()["deleted"], 1)
             finally:
                 monitor.close()
 
@@ -351,8 +359,8 @@ class NativeEditFlowTests(unittest.TestCase):
                         events = copy.deepcopy(calendar.events)
                         with patch.object(calendar, "get", wraps=calendar.get) as get:
                             result = monitor.run_once()
-                        self.assertFalse(result["ok"], result)
-                        self.assertEqual(get.call_count, 0)
+                        self.assertEqual(result["ok"], label == "CalendarEventId", result)
+                        self.assertEqual(get.call_count, 0 if label == "ScheduleSyncId" else 3)
                         self.assertEqual(sheets.book, before)
                         self.assertEqual(len(sheets.writes), writes)
                         self.assertEqual(calendar.events, events)
@@ -380,8 +388,15 @@ class NativeEditFlowTests(unittest.TestCase):
                 self.assertEqual(result["updated"], 1)
                 self.assertEqual((calendar.inserts, calendar.updates, calendar.deletes), (4, 0, 0))
                 new = next(p for p in scan(sheets.book)["patients"] if p["name"] == "合成新月份")
-                self.assertTrue(new["uid"] and new["event_id"])
+                self.assertTrue(new["uid"])
+                self.assertNotIn("CalendarEventId", new["cols"])
+                self.assertIn(monitor.store.get("event", new["uid"])["event_id"], calendar.events)
                 self.assertEqual(new["fields"]["醫院"], "")
+                # UID aligns with the legacy month, leaving one empty
+                # spacer where the old event column would have been.
+                self.assertEqual(new["cols"]["ScheduleSyncId"], len(labels) + 1)
+                for cells in before[1]:
+                    cells.append({})
                 self.assertEqual(clinical(sheets.book), before)
                 for uid, eid in originals.items():
                     self.assert_event(sheets, calendar, uid, eid)
