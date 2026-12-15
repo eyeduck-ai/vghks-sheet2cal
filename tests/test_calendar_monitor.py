@@ -251,7 +251,11 @@ class MonitorTests(unittest.TestCase):
 
     def test_offline_core_migration_moves_and_deletion(self):
         with tempfile.TemporaryDirectory() as directory:
-            self.assertEqual(len(checks(directory)), 7)
+            self.assertCountEqual(checks(directory), [
+                "automatic-system-column-setup", "header-date-and-hospital", "headers-do-not-create-events",
+                "idempotent-full-scan", "full-row-cross-month-stable-event", "two-scan-row-deletion",
+                "absent-sheet-deletion-guard", "incremental-mrn-and-name-required", "independent-full-deadline",
+            ])
 
     def test_uncertain_creation_reuses_stable_id_after_restart(self):
         with tempfile.TemporaryDirectory() as directory:

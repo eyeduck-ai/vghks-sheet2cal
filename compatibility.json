@@ -4,6 +4,6 @@
   "gas_revision": "d50749aaa84ae7fd457a3d6ccd3f384b3fd8e8d1",
   "bot_repository": "eyeduck-ai/vghks-bot",
   "bot_revision": "b4a89c238af419fe25db7a5f570fa649c0383de7",
-  "policy_version": "3.0.0",
-  "policy_revision": "d50749aaa84ae7fd457a3d6ccd3f384b3fd8e8d1"
+  "policy_version": "3.1.0",
+  "policy_revision": "be3d1a86f2fc403685541266cf7245f958f42c95"
 }

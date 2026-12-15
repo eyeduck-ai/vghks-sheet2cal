@@ -1,4 +1,4 @@
-"""Five-minute source observations are read-only and independent of Calendar runs."""
+"""Diagnostic observation is read-only. The scheduled delta writer is separate."""
 import copy
 import tempfile
 import unittest
@@ -128,7 +128,7 @@ class ObservationLoopTests(unittest.TestCase):
                     monitor.next_observation = 0
                     with patch.object(monitor.stop, "wait", side_effect=[False, True]), \
                             patch.object(monitor, "run_once") as hourly, \
-                            patch.object(monitor, "observe_once") as observer, \
+                            patch.object(monitor, "incremental_once") as observer, \
                             patch("vghks_sheet2cal.calendar_monitor.timestamp", return_value="2026-11-10T12:00:00+08:00"), \
                             patch("vghks_sheet2cal.calendar_monitor.time.monotonic", return_value=1000):
                         monitor._loop()
