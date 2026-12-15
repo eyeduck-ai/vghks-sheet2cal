@@ -286,7 +286,7 @@ class MonitorTests(unittest.TestCase):
             finally:
                 monitor.close()
 
-    def test_visible_only_move_and_duplicate_ids_hold_related_event_but_not_healthy_update(self):
+    def test_cleared_visible_move_gets_new_binding_while_duplicates_remain_blocked(self):
         for duplicate in (False, True):
             with self.subTest(duplicate=duplicate), tempfile.TemporaryDirectory() as directory:
                 monitor, sheets, calendar = prepared(directory)
@@ -304,14 +304,22 @@ class MonitorTests(unittest.TestCase):
                     sheets.book["sheets"][0]["rows"][healthy["row"]][healthy["cols"]["Plan"]] = cell("合成正常更新")
                     with patch.object(calendar, "get", wraps=calendar.get) as get:
                         result = monitor.run_once()
-                    self.assertFalse(result["ok"], result)
-                    self.assertTrue(result["partial"], result)
+                    self.assertEqual(result["ok"], not duplicate, result)
+                    self.assertEqual(result["partial"], duplicate, result)
+                    self.assertEqual(result["cleared_rows"], 0 if duplicate else 1)
                     requested = [call.args[0] for call in get.call_args_list]
                     self.assertIn(healthy["event_id"], requested)
-                    self.assertNotIn(patients[0]["event_id"], requested)
+                    if duplicate:
+                        self.assertNotIn(patients[0]["event_id"], requested)
+                    else:
+                        self.assertIn(patients[0]["event_id"], requested)
+                        new = scan(sheets.book)["patients"][-1]
+                        self.assertNotEqual(new["uid"], patients[0]["uid"])
+                        self.assertNotEqual(new["event_id"], patients[0]["event_id"])
+                        self.assertIn(new["event_id"], calendar.events)
                     self.assertEqual(calendar.events[patients[0]["event_id"]], bad_event)
                     self.assertIn("Plan: 合成正常更新", calendar.events[healthy["event_id"]]["description"])
-                    self.assertEqual((calendar.inserts, calendar.updates, calendar.deletes), (2, 1, 0))
+                    self.assertEqual((calendar.inserts, calendar.updates, calendar.deletes), (2 if duplicate else 3, 1, 0))
                 finally:
                     monitor.close()
 

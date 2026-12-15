@@ -83,7 +83,7 @@ class NativeEditFlowTests(unittest.TestCase):
             self.assertFalse(any((bounds["sheetId"], index) in blocked
                                  for index in range(bounds["startRowIndex"], bounds["endRowIndex"])))
 
-    def test_manual_add_and_missing_mrn_get_ids_without_manual_maintenance(self):
+    def test_manual_add_gets_schedule_id_and_waits_for_mrn_for_calendar(self):
         with tempfile.TemporaryDirectory() as directory:
             original = native_book(ids=False)
             monitor, sheets, calendar = self.setup_monitor(directory, ids=False)
@@ -99,11 +99,19 @@ class NativeEditFlowTests(unittest.TestCase):
                 before = clinical(sheets.book)
                 result = monitor.run_once()
                 self.assertTrue(result["ok"], result)
-                self.assertEqual(result["updated"], 1)
+                self.assertEqual(result["updated"], 0)
                 new = next(p for p in scan(sheets.book)["patients"] if p["name"] == "合成新患者")
                 self.assertEqual(new["mrn"], "")
                 self.assertEqual(new["fields"]["醫院"], "")
-                self.assertTrue(new["uid"] and new["event_id"])
+                self.assertTrue(new["uid"])
+                self.assertEqual(new["event_id"], "")
+                self.assertEqual(clinical(sheets.book), before)
+                self.assertEqual(calendar.inserts, 3)
+                set_field(sheets, new["uid"], "病歷號", "00004")
+                before = clinical(sheets.book)
+                self.assertEqual(monitor.run_once()["updated"], 1)
+                new = located(sheets, new["uid"])[0]
+                self.assertTrue(new["event_id"])
                 self.assertEqual(clinical(sheets.book), before)
                 self.assertEqual(calendar.inserts, 4)
                 self.assert_event(sheets, calendar, new["uid"], new["event_id"])
@@ -174,7 +182,7 @@ class NativeEditFlowTests(unittest.TestCase):
             finally:
                 monitor.close()
 
-    def test_visible_range_move_quarantines_orphan_and_all_unidentified_candidates(self):
+    def test_incomplete_move_with_remaining_note_quarantines_orphan_and_unidentified_candidates(self):
         with tempfile.TemporaryDirectory() as directory:
             monitor, sheets, calendar = self.setup_monitor(directory)
             try:
@@ -186,6 +194,7 @@ class NativeEditFlowTests(unittest.TestCase):
                 moved[old["cols"]["CalendarEventId"]] = {}
                 sheets.book["sheets"][0]["rows"][old["row"]] = row(MONTH_HEADERS, **{
                     "ScheduleSyncId": old["uid"], "CalendarEventId": old["event_id"]})
+                sheets.book["sheets"][0]["rows"][old["row"]][old["cols"]["Plan"]] = {"note": "合成殘留註記"}
                 sheets.book["sheets"][0]["rows"].extend([moved, fresh_manual_row("99999", "合成無關新增")])
                 set_field(sheets, "d" * 32, "Plan", "合成健康更新")
                 before, writes = copy.deepcopy(sheets.book), len(sheets.writes)

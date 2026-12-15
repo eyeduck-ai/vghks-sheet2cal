@@ -54,7 +54,7 @@ def _text(cells, cols, label):
     return cell_text(_cell(cells, cols, label)).strip()
 
 
-def _content(cell):
+def has_content(cell):
     value = cell.get("userEnteredValue", {})
     effective = cell.get("effectiveValue", {})
     return bool(value and value != {"stringValue": ""} or effective and effective != {"stringValue": ""}
@@ -98,7 +98,7 @@ def _snapshot(book):
         sheets.append({"sheet_id": sid, "sheet": title, "kind": kind, "header_row": header + 1})
         block = None
         for index, cells in enumerate(source):
-            if index != header and not any(_content(cell) for cell in cells):
+            if index != header and not any(has_content(cell) for cell in cells):
                 continue
             columns = keys + [f"custom:{column}" for column in range(len(keys), len(cells))]
             raw = [{key: copy.deepcopy(value) for key, value in cell.items() if key in CELL_FIELDS} for cell in cells]

@@ -9,7 +9,7 @@ from vghks_sheet2cal.binding_writes import (
     resolve_binding_anchors,
 )
 from vghks_sheet2cal.calendar_sync import scan
-from vghks_sheet2cal.selftest_calendar import cell, monthly, workbook
+from vghks_sheet2cal.selftest_calendar import FU_HEADERS, cell, monthly, row, workbook
 
 WORKER = "1" * 32
 OTHER_WORKER = "2" * 32
@@ -125,6 +125,43 @@ class BindingWriteTests(unittest.TestCase):
         self.assertEqual(len(resolved["accepted"]), 2)
         self.assertEqual(apply_filtered_values(book, metadata, resolved["body"]), 2)
         self.assert_correct_bindings(book, plan)
+
+    def test_fu_zero_sheet_id_may_be_omitted_in_marker_response(self):
+        tab = {"properties": {"title": "FU", "sheetId": 0,
+                              "gridProperties": {"rowCount": 100, "columnCount": len(FU_HEADERS)}},
+               "rows": [list(map(cell, FU_HEADERS)),
+                        row(FU_HEADERS, 病歷號="00001", 姓名="合成甲", 日期="2026-11-12", ScheduleSyncId="a" * 32)]}
+        book = workbook(tab)
+        item, = scan(book)["patients"]
+        plan = plan_binding_anchors([(item, "synthetic-fu-event")], WORKER, operation_id=OPERATION)
+        metadata = create_markers(book, plan)
+        response = copy.deepcopy(metadata)
+        del response[0]["location"]["dimensionRange"]["sheetId"]
+        resolved = self.resolve(plan, book, response)
+        self.assertFalse(resolved["row_issues"])
+        self.assertEqual(len(resolved["accepted"]), 1)
+        self.assertEqual(apply_filtered_values(book, metadata, resolved["body"]), 1)
+        self.assert_correct_bindings(book, plan)
+
+    def test_omission_on_nonzero_source_or_invalid_explicit_sheet_id_cannot_target_zero(self):
+        for swapped_id in ("omitted", None, False, 0.0):
+            with self.subTest(sheet_id=swapped_id):
+                tab = monthly(sid=1 if swapped_id == "omitted" else 0)
+                book = workbook(tab)
+                item = scan(book)["patients"][0]
+                plan = plan_binding_anchors([(item, "synthetic-event")], WORKER, operation_id=OPERATION)
+                metadata = create_markers(book, plan)
+                dimensions = metadata[0]["location"]["dimensionRange"]
+                if swapped_id == "omitted":
+                    del dimensions["sheetId"]
+                    # Even a freshly matching UID on tab zero cannot identify a nonzero source.
+                    tab["properties"]["sheetId"] = 0
+                else:
+                    dimensions["sheetId"] = swapped_id
+                resolved = self.resolve(plan, book, metadata)
+                self.assertFalse(resolved["body"]["data"])
+                self.assertFalse(resolved["accepted"])
+                self.assertEqual(len(resolved["row_issues"]), 1)
 
     def test_move_before_marker_attaches_is_deferred_without_any_value_write(self):
         book, _, plan = self.setup_source()
