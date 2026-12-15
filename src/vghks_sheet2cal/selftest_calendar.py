@@ -227,14 +227,16 @@ def checks(directory):
         assert calendar.inserts == 2  # Date headers never become events.
         patients = scan(sheets.book)["patients"]
         assert patients[0]["hospital"] == "高榮" and patients[1]["hospital"] == "聯醫"
-        assert "醫院: 高榮" in calendar.events[patients[0]["event_id"]]["description"]
+        assert all(not p["event_id"] and "CalendarEventId" not in p["cols"] for p in patients)
+        old_id = monitor.store.get("event", patients[0]["uid"])["event_id"]
+        assert "醫院: 高榮" in calendar.events[old_id]["description"]
         assert monitor.run_once()["ok"] and calendar.inserts == 2 and calendar.updates == 0
         # An entire row carries its permanent identity to another month's header.
-        old_id = patients[0]["event_id"]
+        labels = [k for k in MONTH_HEADERS if k != "CalendarEventId"]
         moved = sheets.book["sheets"][0]["rows"].pop(2)
         target = monthly("202611", 2)
         target["rows"] = [copy.deepcopy(sheets.book["sheets"][0]["rows"][0]),
-                          row(MONTH_HEADERS, **{"日期／報到時間": "2026-11-02", "醫院": "聯醫", "病歷號": "◆ 刀日", "ScheduleSyncId": "e" * 32}), moved]
+                          row(labels, **{"日期／報到時間": "2026-11-02", "醫院": "聯醫", "病歷號": "◆ 刀日", "ScheduleSyncId": "e" * 32}), moved]
         target["properties"]["gridProperties"]["columnCount"] = len(target["rows"][0])
         sheets.book["sheets"].append(target)
         assert monitor.run_once()["ok"] and calendar.inserts == 2

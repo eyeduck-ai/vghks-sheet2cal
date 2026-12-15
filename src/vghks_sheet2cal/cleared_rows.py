@@ -70,15 +70,15 @@ def cleanup_candidates(book, view, events, include_fu):
             continue
         header, cols = headers(sheet)
         grid = sheet["properties"]["gridProperties"]
-        if (not {SYNC_HEADER, EVENT_HEADER} <= cols.keys() or not header < index < grid["rowCount"]
+        if (SYNC_HEADER not in cols or not header < index < grid["rowCount"]
                 or _merged(sheet, index)):
             continue
-        uc, ec = cols[SYNC_HEADER], cols[EVENT_HEADER]
+        uc, ec = cols[SYNC_HEADER], cols.get(EVENT_HEADER, -1)
         row = sheet["rows"][index]
         if (max(uc, ec) >= grid["columnCount"] or uc == ec
                 or any(has_content(cell) for i, cell in enumerate(row) if i not in {uc, ec})):
             continue
-        uid, eid = _literal(cell_at(row, uc)), _literal(cell_at(row, ec))
+        uid, eid = _literal(cell_at(row, uc)), _literal(cell_at(row, ec)) if ec >= 0 else ""
         if uid is None or eid is None or not (uid or eid):
             continue
         values = tuple((col, val) for col, val in ((ec, eid), (uc, uid)) if val)

@@ -16,7 +16,8 @@ from vghks_sheet_core.schema import cell_text, monthly_row
 _LAYOUT_NOTE = "__VGHKS_SOURCE_QUARANTINE_LAYOUT__"
 _MESSAGES = {
     "invalid_sync_id": "永久排程識別格式無效，來源內容保留。",
-    "duplicate_sync_id": "永久排程識別重複，所有相關列均暫停；不選取其中一列。",
+    "duplicate_sync_id": "排程 ID 重複，無法唯一確認原排程，相關列均暫停。請核對列出的分頁及列號。",
+    "copy_review": "副本寫入後內容又變動，請核對原列，還原變動或移除多餘副本。",
     "duplicate_event_id": "日曆事件識別重複，所有相關列均暫停；原事件保留。",
     "orphan_sync_id": "此列只剩系統識別，需核對原排程的搬移或刪除。",
     "orphan_event_id": "日曆事件識別缺少有效患者及永久排程識別，原事件保留。",
@@ -51,7 +52,7 @@ def _mask_row(row, technical_columns):
     return masked
 
 
-def project_source(book, *, bound_patient_uids=()):
+def project_source(book, *, bound_patient_uids=(), copy_review=()):
     """Return a write-safe diagnostic projection with connected rows quarantined.
 
     Row references in diagnostics are one-based. ``blocked_rows`` uses zero-based
@@ -114,6 +115,8 @@ def project_source(book, *, bound_patient_uids=()):
             if uid:
                 active_uids.add(uid)
                 by_uid[uid].add(key)
+                if uid in copy_review:
+                    reasons[key].add("copy_review")
                 if not UID.fullmatch(uid):
                     reasons[key].add("invalid_sync_id")
                 if not person and not is_header:

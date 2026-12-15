@@ -31,7 +31,7 @@ const context = vm.createContext({
   fetch() { return new Promise(() => {}); }, setInterval() {}
 });
 vm.runInContext(fs.readFileSync(staticDir + '/calendar-monitor.js', 'utf8'), context);
-const issue = {sheet: '<script>202611</script>', row: 6, message: '<img onerror=alert(1)>需核對排程'};
+const issue = {sheet: '<script>202611</script>', row: 6, reasons: ['duplicate_sync_id'], message: '<img onerror=alert(1)>需核對排程'};
 const status = {enabled: true, message: '部分完成；已處理其他正常資料列',
   last_attempt: '2026-11-01T09:00:00+08:00', updated: 3, deleted: 0,
   row_issues: [issue], partial: true, scope_from: '2026-11-01',
@@ -41,6 +41,7 @@ context.status = status;
 vm.runInContext('paint(status)', context);
 assert.equal(ids.get('counts').textContent, '更新 3 筆、刪除 0 筆、需核對 1 列');
 assert.equal(ids.get('row-issues-panel').hidden, false);
+assert.match(ids.get('copy-warning').textContent, /無法分辨原排程/);
 assert.equal(ids.get('row-issues').children[0].textContent,
   '<script>202611</script> 第 6 列：<img onerror=alert(1)>需核對排程');
 assert.match(ids.get('history').children[0].textContent, /^部分完成 · /);
@@ -51,6 +52,7 @@ status.message = '同步完成';
 status.history = [{ok: true, updated: 1, message: '同步完成'}];
 vm.runInContext('paint(status)', context);
 assert.equal(ids.get('row-issues-panel').hidden, true);
+assert.equal(ids.get('copy-warning').hidden, true);
 assert.equal(ids.get('row-issues').children.length, 0);
 assert.equal(ids.get('counts').textContent, '更新 1 筆、刪除 0 筆、需核對 0 列');
 assert.match(ids.get('history').children[0].textContent, /^完成 · /);

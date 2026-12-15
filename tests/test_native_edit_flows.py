@@ -359,8 +359,8 @@ class NativeEditFlowTests(unittest.TestCase):
                         events = copy.deepcopy(calendar.events)
                         with patch.object(calendar, "get", wraps=calendar.get) as get:
                             result = monitor.run_once()
-                        self.assertFalse(result["ok"], result)
-                        self.assertEqual(get.call_count, 0)
+                        self.assertEqual(result["ok"], label == "CalendarEventId", result)
+                        self.assertEqual(get.call_count, 0 if label == "ScheduleSyncId" else 3)
                         self.assertEqual(sheets.book, before)
                         self.assertEqual(len(sheets.writes), writes)
                         self.assertEqual(calendar.events, events)
@@ -388,8 +388,15 @@ class NativeEditFlowTests(unittest.TestCase):
                 self.assertEqual(result["updated"], 1)
                 self.assertEqual((calendar.inserts, calendar.updates, calendar.deletes), (4, 0, 0))
                 new = next(p for p in scan(sheets.book)["patients"] if p["name"] == "合成新月份")
-                self.assertTrue(new["uid"] and new["event_id"])
+                self.assertTrue(new["uid"])
+                self.assertNotIn("CalendarEventId", new["cols"])
+                self.assertIn(monitor.store.get("event", new["uid"])["event_id"], calendar.events)
                 self.assertEqual(new["fields"]["醫院"], "")
+                # UID aligns with the legacy month, leaving one empty
+                # spacer where the old event column would have been.
+                self.assertEqual(new["cols"]["ScheduleSyncId"], len(labels) + 1)
+                for cells in before[1]:
+                    cells.append({})
                 self.assertEqual(clinical(sheets.book), before)
                 for uid, eid in originals.items():
                     self.assert_event(sheets, calendar, uid, eid)

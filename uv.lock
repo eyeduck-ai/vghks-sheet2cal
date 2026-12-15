@@ -425,12 +425,12 @@ wheels = [
 
 [[package]]
 name = "vghks-sheet-core"
-version = "1.3.0"
-source = { git = "https://github.com/eyeduck-ai/op_spreadsheet.git?subdirectory=packages%2Fpython&rev=3e4babe8bbb799d103372732bd2e45bc1405fb83#3e4babe8bbb799d103372732bd2e45bc1405fb83" }
+version = "2.0.0"
+source = { git = "https://github.com/eyeduck-ai/op_spreadsheet.git?subdirectory=packages%2Fpython&rev=d50749aaa84ae7fd457a3d6ccd3f384b3fd8e8d1#d50749aaa84ae7fd457a3d6ccd3f384b3fd8e8d1" }
 
 [[package]]
 name = "vghks-sheet2cal"
-version = "2.0.0"
+version = "3.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
@@ -450,6 +450,6 @@ requires-dist = [
     { name = "google-auth", extras = ["requests"], specifier = "==2.58.0" },
     { name = "requests", specifier = "==2.34.2" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.14.14" },
-    { name = "vghks-sheet-core", git = "https://github.com/eyeduck-ai/op_spreadsheet.git?subdirectory=packages%2Fpython&rev=3e4babe8bbb799d103372732bd2e45bc1405fb83" },
+    { name = "vghks-sheet-core", git = "https://github.com/eyeduck-ai/op_spreadsheet.git?subdirectory=packages%2Fpython&rev=d50749aaa84ae7fd457a3d6ccd3f384b3fd8e8d1" },
 ]
 provides-extras = ["dev"]

@@ -24,6 +24,7 @@ from vghks_sheet2cal.calendar_monitor import CalendarMonitor
 from vghks_sheet2cal.calendar_sync import matches, resource, scan
 from vghks_sheet2cal.selftest_calendar import MONTH_HEADERS, MemoryCalendar, MemorySheets, cell, row, workbook
 
+CURRENT_HEADERS = [label for label in MONTH_HEADERS if label != "CalendarEventId"]
 SPREADSHEET = "synthetic-writer-lifecycle-00000000001"
 
 
@@ -116,8 +117,8 @@ class WriterSheets(MemorySheets):
 
 def seed_book():
     return workbook({"properties": {"sheetId": 1, "title": "203011", "gridProperties": {
-                         "rowCount": 100, "columnCount": len(MONTH_HEADERS)}},
-                     "rows": [list(map(cell, MONTH_HEADERS)), row(MONTH_HEADERS, **{
+                         "rowCount": 100, "columnCount": len(CURRENT_HEADERS)}},
+                     "rows": [list(map(cell, CURRENT_HEADERS)), row(CURRENT_HEADERS, **{
                          "日期／報到時間": "2030-11-10", "醫院": "高榮", "病歷號": "◆ 刀日",
                          "ScheduleSyncId": "a" * 32})],
                      "column_widths": [], "protectedRanges": [], "merges": []})
@@ -161,7 +162,7 @@ def sync(monitor):
 
 def check_event(sheets, calendar, uid, eid):
     item = patient(sheets, uid)
-    require(item["event_id"] == eid and matches(calendar.events.get(eid), resource(item, SPREADSHEET)),
+    require("CalendarEventId" not in item["cols"] and matches(calendar.events.get(eid), resource(item, SPREADSHEET)),
             "Calendar event identity or rendered fields differ from the writer's output")
     return item
 
@@ -199,7 +200,7 @@ def exercise(bot_repo):
                     "Main writer values landed in the wrong clinical columns")
             edit(sheets, patient(sheets, uid), "日期／報到時間", "08:30")
             require(sync(monitor)["updated"] == 2 and calendar.inserts == 2, "Writer inserts must create exactly two events")
-            eid, healthy_eid = patient(sheets, uid)["event_id"], patient(sheets, healthy_uid)["event_id"]
+            eid, healthy_eid = (monitor.store.get("event", key)["event_id"] for key in (uid, healthy_uid))
             update = proposal("00001", "合成甲", iol="SYNTH-IOL-UPDATED", plan="合成更新")
             update.update(target_sync_id=uid, selected_fields=["iol", "plan"])
             apply_writer(Planner(sheets.read_all(), SPREADSHEET, [update]), sheets, verify)
@@ -228,10 +229,10 @@ def exercise(bot_repo):
             # writer updates an unrelated, already-bound patient in the sheet.
             november = next(sheet for sheet in sheets.book["sheets"] if sheet["properties"]["title"] == "203011")
             index = len(november["rows"])
-            manual = row(MONTH_HEADERS, **{"病歷號": "00003", "姓名": "合成丙", "術式": "Phaco-IOL", "側別": "OS"})
+            manual = row(CURRENT_HEADERS, **{"病歷號": "00003", "姓名": "合成丙", "術式": "Phaco-IOL", "側別": "OS"})
             sheets.write([{"updateCells": {"range": {"sheetId": november["properties"]["sheetId"],
                 "startRowIndex": index, "endRowIndex": index + 1, "startColumnIndex": 0,
-                "endColumnIndex": len(MONTH_HEADERS)}, "rows": [{"values": manual}], "fields": "userEnteredValue"}}])
+                "endColumnIndex": len(CURRENT_HEADERS)}, "rows": [{"values": manual}], "fields": "userEnteredValue"}}])
             healthy.update(target_sync_id=healthy_uid, selected_fields=["plan"])
             healthy["fields"]["plan"] = "另一位合成更新"
             apply_writer(Planner(sheets.read_all(), SPREADSHEET, [healthy]), sheets, verify)
@@ -262,7 +263,7 @@ def exercise(bot_repo):
             require(fu["items"][0]["action"] == "keep" and patient(sheets, fu_uid) == before,
                     "Repeated main FU writer must preserve manual dates, details and stable UID")
             require(sync(monitor)["updated"] == 1 and calendar.inserts == 4, "Dated FU must create exactly one event")
-            fu_eid = patient(sheets, fu_uid)["event_id"]
+            fu_eid = monitor.store.get("event", fu_uid)["event_id"]
             apply_writer(FUPlanner(sheets.read_all(), SPREADSHEET, [draft]), sheets, verify)
             require(sync(monitor)["updated"] == 0 and calendar.inserts == 4, "Repeated FU producer must preserve Calendar binding")
             check_event(sheets, calendar, fu_uid, fu_eid)
