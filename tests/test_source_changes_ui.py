@@ -53,9 +53,14 @@ assert.equal(ids.get('source-changes').children.length, 0);
 assert.equal(ids.get('source-observation-error').hidden, true);
 assert.equal(ids.get('sheets-usage').textContent, '尚未使用');
 assert.equal(ids.get('calendar-usage').textContent, '尚未使用');
-assert.match(ids.get('source-frequency').textContent, /5 分鐘（300 秒）/);
-assert.match(ids.get('source-frequency').textContent, /日曆每 60 分鐘同步/);
-assert.match(ids.get('source-frequency').textContent, /不是即時或每次編輯觸發/);
+assert.match(ids.get('source-frequency').textContent, /每 5 分鐘執行增量同步/);
+assert.match(ids.get('source-frequency').textContent, /每 60 分鐘完整核對日曆/);
+assert(html.includes('病歷號與姓名都要填妥'));
+assert(html.includes('每輪最多處理 12 筆，其餘自動留到下一輪'));
+assert(html.includes('增量同步不刪除日曆事件，也不累計缺列確認次數'));
+assert.match(ids.get('incremental-state').textContent, /尚未執行/);
+assert.equal(ids.get('incremental-api').textContent, '—');
+assert.equal(ids.get('incremental-row-issues-panel').hidden, true);
 status.source_observation_error = '<img onerror=alert(1)>刀表觀察暫未完成；稍後重試。';
 vm.runInContext('paint(status)', context);
 assert.equal(ids.get('source-observation-error').hidden, false);
@@ -74,7 +79,43 @@ assert.equal(ids.get('source-empty').hidden, false);
 assert.match(ids.get('state').textContent, /^同步受阻/);
 assert.equal(ids.get('success').textContent,
   '2026-11-10T17:00:00+08:00（距今 1 小時）');
-assert(html.includes('不是每次編輯的歷史，也不代表日曆已更新'));
+assert(html.includes('日曆更新結果請查看上方的增量同步與完整同步狀態'));
+status.api = {sheets: {requests: 10}, calendar: {requests: 26, quota_units: 26}};
+status.incremental = {at: '2026-11-10T18:05:00+08:00', ok: true, duration_seconds: 2.5,
+  updated: 1, message: '核對完成', row_issues: [], copies_assigned: 1, deferred: 0,
+  api: {sheets: {requests: 6}, calendar: {requests: 3, quota_units: 5}}};
+vm.runInContext('paint(status)', context);
+assert.match(ids.get('incremental-state').textContent, /已完成.*核對完成/);
+assert.equal(ids.get('incremental-last').textContent, status.incremental.at);
+assert.equal(ids.get('incremental-duration').textContent, '2.5 秒');
+assert.equal(ids.get('incremental-counts').textContent, '更新 1 筆、需核對 0 列、已配號副本 1 筆');
+assert.equal(ids.get('incremental-api').textContent, 'Sheets 6 次 · Calendar 3 次（5 單位）');
+assert.equal(ids.get('full-api').textContent, 'Sheets 10 次 · Calendar 26 次（26 單位）');
+assert.equal(ids.get('last').textContent, status.last_attempt);
+assert.match(ids.get('state').textContent, /^同步受阻/, 'An incremental success must not hide a full failure');
+for (const running of ['incremental_running', 'running']) {
+  status[running] = true;
+  vm.runInContext('paint(status)', context);
+  for (const name of ['run', 'prepare', 'check']) assert(ids.get(name).disabled);
+  assert(!ids.get('pause').disabled);
+  if (running === 'incremental_running') {
+    assert.match(ids.get('incremental-state').textContent, /^增量同步執行中.*上輪已完成/);
+    assert(!ids.get('state').textContent.includes('執行中'));
+  }
+  status[running] = false;
+  vm.runInContext('paint(status)', context);
+  for (const name of ['run', 'prepare', 'check']) assert(!ids.get(name).disabled);
+}
+status.incremental = {ok: false, partial: true, message: '有待核對的資料列', deferred: 2,
+  row_issues: [{sheet: 'FU', row: 3, message: '<img onerror=alert(1)>需核對副本',
+    reasons: ['duplicate_sync_id'], uid: 'PRIVATE-SYNTHETIC-UID', mrn: 'PRIVATE-SYNTHETIC-MRN'}]};
+vm.runInContext('paint(status)', context);
+assert(ids.get('incremental-state').classList.contains('warning'));
+assert.equal(ids.get('incremental-row-issues-panel').hidden, false);
+assert.equal(ids.get('incremental-copy-warning').hidden, false);
+assert.equal(ids.get('incremental-row-issues').children[0].textContent, 'FU 第 3 列：<img onerror=alert(1)>需核對副本');
+assert.match(ids.get('incremental-counts').textContent, /需核對 1 列、待處理 2 筆/);
+assert.equal(ids.get('row-issues-panel').hidden, true);
 status.source_observation = {at: '2026-11-10T19:00:00+08:00', phase: 'source', revision: 2,
   baseline: false, changed: 4, added: 1, moved: 1, modified: 1, removed: 1,
   diagnostic_counts: {orphan_sync_id: 1}};
@@ -183,7 +224,20 @@ assert.match(ids.get('state').textContent, /^同步受阻/,
   assert.match(ids.get('state').textContent, /^同步正常/,
     'An observation-only error must not replace the last Calendar result');
   assert.equal(ids.get('source-observation-error').hidden, false);
-  assert.match(ids.get('source-frequency').textContent, /日曆每 120 分鐘同步/);
+  assert.match(ids.get('source-frequency').textContent, /每 120 分鐘完整核對日曆/);
+  status.incremental = {ok: false, message: '增量同步遇到連線錯誤'};
+  vm.runInContext('paint(status)', context);
+  assert.match(ids.get('state').textContent, /^同步正常/, 'An incremental failure must not overwrite full success');
+  assert(ids.get('incremental-state').classList.contains('blocked'));
+  assert.match(ids.get('incremental-state').textContent, /未完成.*連線錯誤/);
+  assert.equal(ids.get('incremental-row-issues-panel').hidden, true);
+  assert.equal(ids.get('incremental-copy-warning').hidden, true);
+  status.incremental = {ok: true, updated: 0, message: '日曆無異動',
+    api: {sheets: {requests: 5}, calendar: {requests: 0, quota_units: 0}}};
+  vm.runInContext('paint(status)', context);
+  assert(!ids.get('incremental-state').classList.contains('blocked'));
+  assert(!ids.get('incremental-state').classList.contains('warning'));
+  assert.equal(ids.get('incremental-api').textContent, 'Sheets 5 次 · Calendar 0 次（0 單位）');
   status.source_changes = Array.from({length: 25}, () => status.source_changes[0]);
   vm.runInContext('paint(status)', context);
   assert.equal(ids.get('source-changes').children.length, 20, 'The source history view is bounded');

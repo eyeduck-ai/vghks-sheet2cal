@@ -1,5 +1,5 @@
 {
-  "policy_version": "3.0.0",
+  "policy_version": "3.1.0",
   "schema_contract_version": "2.0.0",
   "applies_to": "vghks-sheet2cal",
   "timezone": "Asia/Taipei",
@@ -13,7 +13,7 @@
     "tracking": ["ScheduleSyncId"],
     "bindings": "Store Calendar event IDs locally by source and ScheduleSyncId. UID-only tabs never receive a CalendarEventId column or event writeback. Legacy tabs retain their existing bindings during migration.",
     "copied_rows": "A repeated literal patient UID on UID-only tabs may be split only when exactly one row matches the previously confirmed sheet, effective day, day UID and full source content. Verify before and after conditional writes. No row order tiebreaker, no assigning a copy the original event. Keep unresolved groups quarantined and visible.",
-    "manual_add": "Allocate a missing schedule ID for an unambiguous patient row. A nonblank MRN and eligible date are required to create or recreate an event. An existing compatible event may be updated during a temporary MRN gap.",
+    "manual_add": "Allocate a missing schedule ID for an unambiguous patient row. Both a nonblank MRN and a nonblank name plus an eligible date are required to create or recreate an event. An existing compatible event may be updated if one nonblank patient anchor still matches.",
     "whole_row_move": "A native whole-row move carries the schedule UID and updates the original Calendar event, including moves between day blocks, campuses or supported tabs with compatible headers and column layout.",
     "delete_and_retype": "A fully deleted row followed by a newly typed row is a new schedule with new IDs, even for the same patient. Retire the old event under the normal missing-row rules.",
     "no_inferred_pairing": "Never recover or merge deleted/new rows by name, MRN, date or clinical-field similarity. Resolve event IDs locally, preserving legacy associations.",
@@ -46,6 +46,12 @@
   },
   "calendar": {
     "interval_seconds": 3600,
+    "incremental": {
+      "max_candidates": 12,
+      "source": "Reuse the 300-second source read. Validate the complete context and technical IDs before allocating new IDs or splitting proven copies. Recheck writes. Only call Calendar for new, changed or unresolved eligible events, comparing desired content with the confirmed event by schedule ID, never with the last observed revision.",
+      "guard": "Rotate excess work through subsequent passes. Retry uncertain bindings by stable ID. Save confirmed events and copy evidence separately from the hourly inventory. A restored reference interrupts missing-row evidence. Never remove residual IDs, increment absence counters, delete events, replace full success/failure or change the full deadline during incremental work.",
+      "full": "Full reconciliation takes priority and verifies even apparently unchanged events. Only full cycles perform orphan cleanup and confirm absence for retirement."
+    },
     "scope": "Reconcile schedules dated today or later in Asia/Taipei; scan all supported tabs and identities for safety. Include FU; FU takes precedence over All. Undated new FU and day headers have no event.",
     "past_to_current": "When the current source date returns to today/future, resume the original bound event regardless of an old cached past date or protection marker.",
     "current_to_past": "Update the original existing event once, verify Calendar and persist confirmation before skipping it. Never create a missing past event. Naturally elapsed confirmed past schedules require no per-event Calendar requests.",
@@ -72,7 +78,7 @@
     "row_facts": "Preserve entered/formula and effective/displayed cells, notes, strikethrough, physical location and resolved day/campus. Unique stable IDs anchor moves; duplicate/orphan diagnostics remain visible.",
     "deduplication": "Unchanged snapshots reuse the revision. A blank-to-assigned UID at the same physical row with identical clinical cells/formulas and effective route is a technical modification, not a clinical identity match.",
     "public_history": "Expose only bounded counts, revision/time, sheet/row, date/campus and changed field names; full clinical values remain private.",
-    "limits": "This is observed net change between reads, not every edit or an atomic Sheets change log. Observation performs no Calendar calls, ID allocation or deletion confirmation and never implies Calendar success."
+    "limits": "This is observed net change between reads, not every edit or an atomic Sheets change log. Observation alone is read-only and never implies Calendar success. The scheduled incremental phase reuses its source under the writer lock."
   },
   "release": {
     "core_and_schema": "Pin compatible 2.0.0 producer, GAS and monitor schema artifacts independently of the monitor execution policy.",

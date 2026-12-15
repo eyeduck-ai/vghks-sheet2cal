@@ -8,6 +8,7 @@ from vghks_sheet_core.contract import CONTRACT_VERSION
 from vghks_sheet2cal.monitor_policy import (
     CHANGE_RETENTION,
     DELETION_CONFIRMATION_CYCLES,
+    INCREMENTAL_BATCH_SIZE,
     OBSERVATION_RETENTION,
     OBSERVATION_SECONDS,
     POLICY,
@@ -23,4 +24,5 @@ class MonitorPolicyTests(unittest.TestCase):
         self.assertEqual(POLICY["applies_to"], "vghks-sheet2cal")
         self.assertEqual((OBSERVATION_SECONDS, OBSERVATION_RETENTION, CHANGE_RETENTION), (300, 200, 10000))
         self.assertEqual(DELETION_CONFIRMATION_CYCLES, 2)
+        self.assertEqual(INCREMENTAL_BATCH_SIZE, 12)
         self.assertEqual(POLICY["calendar"]["conditional_writes"]["update_and_delete_header"], "If-Match")

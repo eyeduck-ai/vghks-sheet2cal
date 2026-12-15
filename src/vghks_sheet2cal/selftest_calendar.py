@@ -246,6 +246,16 @@ def checks(directory):
         target["rows"].pop()
         assert monitor.run_once()["ok"] and calendar.deletes == 0
         assert monitor.run_once()["ok"] and calendar.deletes == 1
+        # Test the installed incremental path independently of the hourly
+        # clock. A real MRN can reserve a slot before the name is known.
+        monitor.configure({"enabled": True})
+        deadline = monitor.store.get("config", "settings")["next_check"]
+        target["rows"].append(row(labels, 病歷號="00003"))
+        assert monitor.incremental_once()["ok"] and calendar.inserts == 2
+        target["rows"][-1][labels.index("姓名")] = cell("合成丙")
+        assert monitor.incremental_once()["updated"] == 1 and calendar.inserts == 3
+        assert monitor.incremental_once()["updated"] == 0
+        assert monitor.store.get("config", "settings")["next_check"] == deadline
         # Whole-page disappearance is held on every later scan.
         sheets.book["sheets"].pop(0)
         for _ in range(3):
@@ -253,7 +263,8 @@ def checks(directory):
             assert held["partial"] and held["deletion_hold"] and held["failure_code"] == "missing_sheet"
         assert calendar.deletes == 1
         return ["automatic-system-column-setup", "header-date-and-hospital", "headers-do-not-create-events",
-                "idempotent-full-scan", "full-row-cross-month-stable-event", "two-scan-row-deletion", "absent-sheet-deletion-guard"]
+                "idempotent-full-scan", "full-row-cross-month-stable-event", "two-scan-row-deletion", "absent-sheet-deletion-guard",
+                "incremental-mrn-and-name-required", "independent-full-deadline"]
     finally:
         monitor.close()
 
