@@ -247,7 +247,8 @@ def checks(directory):
         # Whole-page disappearance is held on every later scan.
         sheets.book["sheets"].pop(0)
         for _ in range(3):
-            assert monitor.run_once()["ok"]
+            held = monitor.run_once()
+            assert held["partial"] and held["deletion_hold"] and held["failure_code"] == "missing_sheet"
         assert calendar.deletes == 1
         return ["automatic-system-column-setup", "header-date-and-hospital", "headers-do-not-create-events",
                 "idempotent-full-scan", "full-row-cross-month-stable-event", "two-scan-row-deletion", "absent-sheet-deletion-guard"]

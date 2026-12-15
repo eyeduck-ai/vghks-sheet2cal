@@ -183,7 +183,27 @@ def project_source(book, *, bound_patient_uids=()):
                 cols = records[sid, index]["cols"]
                 technical = {cols[label] for label in (SYNC_HEADER, EVENT_HEADER) if label in cols}
                 sheet["rows"][index] = _mask_row(row, technical)
+    # Preserve evidence from the unmasked workbook. Only unambiguous months
+    # with a complete ID inventory can later prove handoff to an annual archive.
+    months, archives = defaultdict(set), defaultdict(set)
+    unresolved, unsafe_months = set(), set()
+    for key, record in records.items():
+        sid, uid = key[0], record["uid"]
+        if key in blocked:
+            unsafe_months.add(sid)
+            if (not UID.fullmatch(uid) and not record["event_id"]
+                    and reasons[key] & {"invalid_sync_id", "formula_identity"}):
+                unresolved.add(sid)
+        elif uid and record["kind"] == "ARCHIVE":
+            archives[record["sheet"][-4:]].add(uid)
+        elif uid and record["kind"] == "MONTHLY":
+            months[sid].add(uid)
+    inventory = {str(s["properties"]["sheetId"]): {
+        "year": s["properties"]["title"][:4], "uids": sorted(months[s["properties"]["sheetId"]])}
+        for s in book["sheets"] if s["properties"]["sheetId"] in months
+        and s["properties"]["sheetId"] not in unsafe_months}
     return {"book": projected, "row_issues": row_issues, "blocked_rows": blocked,
+            "months": inventory, "archives": dict(archives), "unresolved_sheets": unresolved,
             "blocked_uids": {records[key]["uid"] for key in blocked if records[key]["uid"]},
             "blocked_event_ids": {records[key]["event_id"] for key in blocked if records[key]["event_id"]},
             "active_uids": active_uids, "active_event_ids": active_events, "global_issues": global_issues}

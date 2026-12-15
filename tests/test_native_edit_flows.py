@@ -247,7 +247,7 @@ class NativeEditFlowTests(unittest.TestCase):
             finally:
                 monitor.close()
 
-    def test_foreign_missing_event_blocks_all_retirements_after_healthy_update(self):
+    def test_foreign_missing_event_blocks_only_its_own_retirement(self):
         with tempfile.TemporaryDirectory() as directory:
             monitor, sheets, calendar = self.setup_monitor(directory)
             try:
@@ -266,16 +266,15 @@ class NativeEditFlowTests(unittest.TestCase):
                 result = monitor.run_once()
                 self.assertTrue(result["partial"], result)
                 self.assertEqual(result["updated"], 1)
-                self.assertEqual(calendar.deletes, 0)
-                self.assertIn(first["event_id"], calendar.events)
+                self.assertEqual(calendar.deletes, 1)
+                self.assertNotIn(first["event_id"], calendar.events)
                 self.assertEqual(calendar.events[later["event_id"]], foreign_before)
-                self.assertEqual(monitor.store.get("scan", "last"), scan_before)
-                for item in (first, later):
-                    self.assertEqual(monitor.store.get("event", item["uid"])["missing"], 0)
+                self.assertEqual(monitor.store.get("scan", "last")["sheet_ids"], scan_before["sheet_ids"])
+                self.assertEqual(monitor.store.get("event", later["uid"])["missing"], 0)
                 calendar.events[later["event_id"]]["extendedProperties"]["private"]["vghksSyncId"] = later["uid"]
                 self.assertTrue(monitor.run_once()["ok"])
-                self.assertEqual(calendar.deletes, 0)
-                self.assertEqual(monitor.run_once()["deleted"], 2)
+                self.assertEqual(calendar.deletes, 1)
+                self.assertEqual(monitor.run_once()["deleted"], 1)
             finally:
                 monitor.close()
 
